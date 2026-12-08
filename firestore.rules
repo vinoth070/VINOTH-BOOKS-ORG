@@ -1,0 +1,254 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core Primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isBootstrappedOwner() {
+      return isEmailVerified() && request.auth.token.email == 'kalikalivino17@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedOwner() || (
+        isEmailVerified() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // Validation Blueprints
+    function isValidBook(data) {
+      return data.keys().hasAll(['id', 'title', 'author', 'categoryId', 'price', 'currency', 'published', 'available', 'featured', 'description', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'title', 'author', 'categoryId', 'description', 'price', 'currency', 'published', 'available', 'featured', 'updatedAt']) &&
+        isValidId(data.id) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 180 &&
+        data.author is string && data.author.size() >= 1 && data.author.size() <= 120 &&
+        isValidId(data.categoryId) &&
+        data.description is string && data.description.size() <= 1000 &&
+        data.price is number && data.price >= 0 && data.price <= 100000 &&
+        data.currency == 'INR' &&
+        data.published is bool &&
+        data.available is bool &&
+        data.featured is bool &&
+        data.updatedAt is string && data.updatedAt.size() >= 10 && data.updatedAt.size() <= 64;
+    }
+
+    function isValidCategory(data) {
+      return data.keys().hasAll(['id', 'name', 'slug', 'sortOrder']) &&
+        data.keys().hasOnly(['id', 'name', 'slug', 'sortOrder']) &&
+        isValidId(data.id) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        data.slug is string && data.slug.size() >= 1 && data.slug.size() <= 80 &&
+        data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 1000;
+    }
+
+    function isValidHomepageContent(data) {
+      return data.keys().hasAll(['heroLabel', 'heroHeading', 'heroSubtitle', 'promoBannerEnabled', 'promoBannerText']) &&
+        data.keys().hasOnly(['heroLabel', 'heroHeading', 'heroSubtitle', 'promoBannerEnabled', 'promoBannerText']) &&
+        data.heroLabel is string && data.heroLabel.size() >= 1 && data.heroLabel.size() <= 120 &&
+        data.heroHeading is string && data.heroHeading.size() >= 1 && data.heroHeading.size() <= 200 &&
+        data.heroSubtitle is string && data.heroSubtitle.size() >= 1 && data.heroSubtitle.size() <= 500 &&
+        data.promoBannerEnabled is bool &&
+        data.promoBannerText is string && data.promoBannerText.size() <= 240;
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'name', 'email', 'membershipStatus', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'name', 'email', 'membershipStatus', 'createdAt']) &&
+        isValidId(data.uid) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.email is string && data.email.size() >= 5 && data.email.size() <= 180 &&
+        data.membershipStatus in ['pending', 'approved', 'rejected', 'suspended'] &&
+        data.createdAt is string && data.createdAt.size() >= 10 && data.createdAt.size() <= 64;
+    }
+
+    function isValidMembershipRequest(data) {
+      return data.keys().hasAll(['userId', 'name', 'email', 'status', 'requestedAt']) &&
+        data.keys().hasOnly(['userId', 'name', 'email', 'status', 'requestedAt']) &&
+        isValidId(data.userId) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.email is string && data.email.size() >= 5 && data.email.size() <= 180 &&
+        data.status in ['pending', 'approved', 'rejected', 'suspended'] &&
+        data.requestedAt is string && data.requestedAt.size() >= 10 && data.requestedAt.size() <= 64;
+    }
+
+    function isValidWishlistItem(data, userId, bookId) {
+      return data.keys().hasAll(['userId', 'bookId', 'createdAt']) &&
+        data.keys().hasOnly(['userId', 'bookId', 'createdAt']) &&
+        isValidId(data.userId) &&
+        data.userId == userId &&
+        data.userId == request.auth.uid &&
+        isValidId(data.bookId) &&
+        data.bookId == bookId &&
+        data.createdAt is string && data.createdAt.size() >= 10 && data.createdAt.size() <= 64;
+    }
+
+    function isValidReview(data) {
+      return data.keys().hasAll(['bookId', 'userId', 'userName', 'rating', 'title', 'comment', 'createdAt']) &&
+        data.keys().hasOnly(['bookId', 'userId', 'userName', 'rating', 'title', 'comment', 'createdAt']) &&
+        isValidId(data.bookId) &&
+        isValidId(data.userId) &&
+        data.userId == request.auth.uid &&
+        data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 100 &&
+        data.rating is number && data.rating >= 1 && data.rating <= 5 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 140 &&
+        data.comment is string && data.comment.size() >= 1 && data.comment.size() <= 1200 &&
+        data.createdAt is string && data.createdAt.size() >= 10 && data.createdAt.size() <= 64;
+    }
+
+    function isValidPaymentConfigStatus(data) {
+      return data.keys().hasAll(['enabled', 'mode', 'currency', 'updatedAt']) &&
+        data.keys().hasOnly(['enabled', 'mode', 'currency', 'updatedAt']) &&
+        data.enabled is bool &&
+        data.mode in ['test', 'live'] &&
+        data.currency == 'INR' &&
+        data.updatedAt is string && data.updatedAt.size() >= 10 && data.updatedAt.size() <= 64;
+    }
+
+    function isValidAdminRecord(data, userId) {
+      return data.keys().hasAll(['uid', 'role']) &&
+        data.keys().hasOnly(['uid', 'role']) &&
+        isValidId(data.uid) &&
+        data.uid == userId &&
+        data.role in ['owner', 'admin', 'editor', 'support'];
+    }
+
+    // Books Catalog (Published books public; drafts & writes admin-only)
+    match /books/{bookId} {
+      allow get: if isValidId(bookId) && (existing().published == true || isAdmin());
+      allow list: if resource.data.published == true || isAdmin();
+      allow create: if isValidId(bookId) && isValidBook(incoming()) && incoming().id == bookId && isAdmin();
+      allow update: if isValidId(bookId) && isValidBook(incoming()) && incoming().id == existing().id && isAdmin();
+      allow delete: if isValidId(bookId) && isAdmin();
+    }
+
+    // Categories
+    match /categories/{categoryId} {
+      allow get: if isValidId(categoryId);
+      allow list: if resource.data.name is string;
+      allow create: if isValidId(categoryId) && isValidCategory(incoming()) && incoming().id == categoryId && isAdmin();
+      allow update: if isValidId(categoryId) && isValidCategory(incoming()) && incoming().id == existing().id && isAdmin();
+      allow delete: if isValidId(categoryId) && isAdmin();
+    }
+
+    // Site Editorial Content
+    match /siteContent/{docId} {
+      allow get: if isValidId(docId);
+      allow list: if resource.data.heroHeading is string;
+      allow create: if isValidId(docId) && isValidHomepageContent(incoming()) && isAdmin();
+      allow update: if isValidId(docId) && isValidHomepageContent(incoming()) && isAdmin();
+      allow delete: if isValidId(docId) && isAdmin();
+    }
+
+    // Private Customer Profiles (Strict PII Isolation; self-approval strictly blocked)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isEmailVerified() && isValidId(userId) && isOwner(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().membershipStatus == 'pending';
+      allow update: if isEmailVerified() && isValidId(userId) && isValidUserProfile(incoming()) && (
+        isAdmin() || (
+          isOwner(userId) &&
+          incoming().uid == existing().uid &&
+          incoming().membershipStatus == existing().membershipStatus &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['name'])
+        )
+      );
+      allow delete: if isValidId(userId) && isAdmin();
+
+      // Master-Gated Wishlist Subcollection
+      match /wishlist/{bookId} {
+        allow get: if isValidId(userId) && isValidId(bookId) && (isOwner(userId) || isAdmin());
+        allow list: if isSignedIn() && (isOwner(userId) || isAdmin()) && resource.data.userId == userId;
+        allow create: if isEmailVerified() && isValidId(userId) && isValidId(bookId) && isOwner(userId) &&
+          isValidWishlistItem(incoming(), userId, bookId);
+        allow update: if false;
+        allow delete: if isEmailVerified() && isValidId(userId) && isValidId(bookId) && (isOwner(userId) || isAdmin());
+      }
+    }
+
+    // Membership Requests (User can only create pending request for self; only Admin can review/update)
+    match /membershipRequests/{requestId} {
+      allow get: if isValidId(requestId) && (isAdmin() || (isSignedIn() && existing().userId == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow create: if isEmailVerified() && isValidId(requestId) &&
+        isValidMembershipRequest(incoming()) &&
+        incoming().userId == request.auth.uid &&
+        incoming().status == 'pending';
+      allow update: if isAdmin() && isValidId(requestId) && isValidMembershipRequest(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().requestedAt == existing().requestedAt;
+      allow delete: if isAdmin() && isValidId(requestId);
+    }
+
+    // Public Reader Reviews
+    match /reviews/{reviewId} {
+      allow get: if isValidId(reviewId);
+      allow list: if resource.data.bookId is string;
+      allow create: if isEmailVerified() && isValidId(reviewId) && isValidReview(incoming());
+      allow update: if isEmailVerified() && isValidId(reviewId) && isValidReview(incoming()) && (
+        isAdmin() || (
+          existing().userId == request.auth.uid &&
+          incoming().userId == existing().userId &&
+          incoming().bookId == existing().bookId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['rating', 'title', 'comment'])
+        )
+      );
+      allow delete: if isEmailVerified() && isValidId(reviewId) && (existing().userId == request.auth.uid || isAdmin());
+    }
+
+    // Non-Secret Razorpay Gateway Status (Admin-Only; API secrets never stored in Firestore)
+    match /paymentConfigurationStatus/{docId} {
+      allow get, list: if isAdmin();
+      allow create, update: if isAdmin() && isValidId(docId) && isValidPaymentConfigStatus(incoming());
+      allow delete: if isAdmin() && isValidId(docId);
+    }
+
+    // Trusted Admin RBAC Registry
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isBootstrappedOwner() && isValidId(userId) && isValidAdminRecord(incoming(), userId);
+      allow update: if isBootstrappedOwner() && isValidId(userId) && isValidAdminRecord(incoming(), userId);
+      allow delete: if isBootstrappedOwner() && isValidId(userId);
+    }
+
+    // Connectivity Health Check Document (read-only)
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+  }
+}

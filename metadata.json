@@ -1,0 +1,6 @@
+{
+  "name": "VINOTH BOOKS",
+  "description": "Premium digital publishing house and interactive 3D ebook bookstore featuring curated editions, instant library access, and a full editorial admin studio.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

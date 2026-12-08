@@ -1,0 +1,437 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  color-scheme: light;
+
+  --bg: #F4F0E8;
+  --surface: #FFFCF6;
+  --surface-2: #EBE5DA;
+  --surface-3: #E0D8C9;
+  --text: #211C19;
+  --text-strong: #15110E;
+  --muted: #6A635B;
+  --accent: #D2372A;
+  --accent-hover: #B82B20;
+  --accent-soft: rgba(210, 55, 42, 0.1);
+  --border: rgba(33, 28, 25, 0.14);
+  --border-strong: rgba(33, 28, 25, 0.24);
+  --shadow: 0 20px 60px rgba(30, 20, 15, 0.1);
+  --shadow-sm: 0 4px 16px rgba(30, 20, 15, 0.06);
+  --book-shadow: rgba(28, 20, 14, 0.28);
+  --paper-edge: #EFE9DD;
+  --paper-edge-line: rgba(33, 28, 25, 0.08);
+  --success: #1D7A4C;
+  --warning: #B56C14;
+  --danger: #C52B23;
+
+  --font-editorial: "Newsreader", Georgia, "Times New Roman", serif;
+  --font-ui: "Inter Tight", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --ease-editorial: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-settle: cubic-bezier(0.16, 1, 0.3, 1);
+
+  --shelf-h: clamp(275px, 41vh, 420px);
+}
+
+[data-theme="dark"],
+.dark {
+  color-scheme: dark;
+
+  --bg: #141110;
+  --surface: #1B1715;
+  --surface-2: #25201D;
+  --surface-3: #302925;
+  --text: #EDE6DC;
+  --text-strong: #F8F3EC;
+  --muted: #A49A90;
+  --accent: #D2372A;
+  --accent-hover: #E54A3D;
+  --accent-soft: rgba(210, 55, 42, 0.16);
+  --border: rgba(237, 230, 220, 0.13);
+  --border-strong: rgba(237, 230, 220, 0.24);
+  --shadow: 0 24px 64px rgba(0, 0, 0, 0.48);
+  --shadow-sm: 0 6px 20px rgba(0, 0, 0, 0.32);
+  --book-shadow: rgba(0, 0, 0, 0.62);
+  --paper-edge: #D5CCB9;
+  --paper-edge-line: rgba(20, 17, 16, 0.16);
+  --success: #3EA671;
+  --warning: #E09838;
+  --danger: #E85245;
+}
+
+/* Circular View Transitions API rules for seamless Light/Dark reveal */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+::view-transition-old(root) {
+  z-index: 1;
+}
+
+::view-transition-new(root) {
+  z-index: 9999;
+}
+
+@layer base {
+  html {
+    background-color: var(--bg);
+    color: var(--text);
+    font-family: var(--font-ui);
+    scroll-behavior: smooth;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    overflow-x: clip;
+  }
+
+  body {
+    background-color: var(--bg);
+    color: var(--text);
+    min-height: 100vh;
+    overflow-x: clip;
+    transition: background-color 280ms var(--ease-settle), color 280ms var(--ease-settle);
+  }
+
+  .dark body {
+    letter-spacing: 0.008em;
+  }
+
+  h1, h2, h3, .font-editorial {
+    font-family: var(--font-editorial);
+  }
+
+  .font-mono-tabular {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  ::selection {
+    background-color: var(--accent);
+    color: #fffcf6;
+  }
+
+  button,
+  a,
+  input,
+  select,
+  textarea {
+    outline-color: var(--accent);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+}
+
+/* =========================================================
+   CINEMATIC AMBIENT BACKGROUND LAYERS
+   ========================================================= */
+.ambient-base-gradient {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  background:
+    radial-gradient(ellipse 90% 60% at 50% 0%, rgba(255, 250, 240, 0.72), transparent 72%),
+    linear-gradient(180deg, #F7F3EB 0%, #F4F0E8 52%, #EDE6D8 100%);
+  transition: opacity 420ms ease;
+}
+
+[data-theme="dark"] .ambient-base-gradient {
+  background:
+    radial-gradient(ellipse 85% 58% at 50% 0%, rgba(68, 28, 24, 0.34), transparent 68%),
+    linear-gradient(180deg, #171312 0%, #141110 56%, #100D0C 100%);
+}
+
+.ambient-light {
+  position: fixed;
+  inset: -18%;
+  pointer-events: none;
+  z-index: 0;
+  background:
+    radial-gradient(ellipse 46% 40% at 18% 22%, rgba(210, 55, 42, 0.085), transparent 62%),
+    radial-gradient(ellipse 52% 46% at 82% 68%, rgba(196, 152, 86, 0.13), transparent 64%),
+    radial-gradient(ellipse 40% 38% at 52% 44%, rgba(255, 250, 238, 0.44), transparent 62%);
+  transform: translate3d(0, 0, 0);
+  will-change: transform;
+  transition: opacity 400ms ease;
+}
+
+[data-theme="dark"] .ambient-light {
+  background:
+    radial-gradient(ellipse 46% 42% at 20% 26%, rgba(154, 34, 28, 0.22), transparent 62%),
+    radial-gradient(ellipse 52% 46% at 80% 66%, rgba(114, 58, 36, 0.16), transparent 64%),
+    radial-gradient(ellipse 42% 38% at 50% 14%, rgba(86, 26, 26, 0.22), transparent 66%);
+}
+
+.editorial-grid-bg {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  background-image:
+    linear-gradient(to right, var(--border) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--border) 1px, transparent 1px);
+  background-size: 96px 96px;
+  opacity: 0.22;
+  mask-image: radial-gradient(ellipse 75% 65% at 50% 45%, black 25%, transparent 88%);
+}
+
+.paper-grain-overlay {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 1;
+  opacity: 0.032;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 220 220' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+
+[data-theme="dark"] .paper-grain-overlay {
+  opacity: 0.045;
+}
+
+/* =========================================================
+   3D BOOKSHELF STAGE & CUBOID GEOMETRY
+   ========================================================= */
+.bookshelf-stage {
+  position: relative;
+  width: 100%;
+  height: calc(var(--shelf-h) + 128px);
+  perspective: 1650px;
+  perspective-origin: 50% 48%;
+  overflow: hidden;
+  user-select: none;
+  touch-action: pan-y;
+}
+
+.shelf-active-spotlight {
+  position: absolute;
+  left: 50%;
+  top: 46%;
+  width: min(560px, 84vw);
+  height: calc(var(--shelf-h) * 1.15);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  background: radial-gradient(
+    ellipse 54% 58% at 50% 50%,
+    rgba(210, 55, 42, 0.11) 0%,
+    rgba(196, 152, 86, 0.08) 38%,
+    transparent 74%
+  );
+  transition: opacity 320ms ease;
+}
+
+[data-theme="dark"] .shelf-active-spotlight {
+  background: radial-gradient(
+    ellipse 56% 60% at 50% 50%,
+    rgba(210, 55, 42, 0.19) 0%,
+    rgba(145, 76, 48, 0.12) 40%,
+    transparent 74%
+  );
+}
+
+.bookshelf-world {
+  position: absolute;
+  inset: 0;
+  transform-style: preserve-3d;
+  pointer-events: none;
+}
+
+.shelf-ledge {
+  position: absolute;
+  left: 5%;
+  right: 5%;
+  bottom: 34px;
+  height: 10px;
+  border-top: 1px solid var(--border-strong);
+  background: linear-gradient(
+    180deg,
+    var(--surface-2) 0%,
+    transparent 100%
+  );
+  opacity: 0.82;
+  pointer-events: none;
+}
+
+.shelf-ledge::after {
+  content: "";
+  position: absolute;
+  left: 4%;
+  right: 4%;
+  top: 2px;
+  height: 30px;
+  background: linear-gradient(to bottom, var(--book-shadow), transparent);
+  opacity: 0.22;
+}
+
+.book-slot {
+  position: absolute;
+  left: 50%;
+  bottom: 44px;
+  width: var(--ws);
+  height: var(--H);
+  margin-left: calc(var(--ws) / -2);
+  transform-style: preserve-3d;
+  transform-origin: center center;
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+.book-face {
+  position: absolute;
+  top: 0;
+  left: 0;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+  overflow: hidden;
+}
+
+.book-spine {
+  width: var(--ws);
+  height: var(--H);
+  transform: translateZ(calc(var(--d) / 2));
+  border-radius: 2px 1px 1px 2px;
+  box-shadow: inset 2px 0 3px rgba(255, 255, 255, 0.14), inset -2px 0 4px rgba(0, 0, 0, 0.28);
+}
+
+.book-spine::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0.14) 0%,
+    rgba(255, 255, 255, 0.02) 22%,
+    rgba(0, 0, 0, 0.04) 76%,
+    rgba(0, 0, 0, 0.22) 100%
+  );
+  opacity: calc(0.45 + var(--spine-shade, 0) * 0.55);
+  pointer-events: none;
+}
+
+.book-cover {
+  width: var(--d);
+  height: var(--H);
+  left: calc((var(--ws) - var(--d)) / 2);
+  transform: rotateY(90deg) translateZ(calc(var(--ws) / 2));
+  border-radius: 1px 3px 3px 1px;
+  box-shadow:
+    inset 4px 0 8px rgba(0, 0, 0, 0.22),
+    inset -1px 0 1px rgba(255, 255, 255, 0.18);
+}
+
+.book-cover::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    112deg,
+    rgba(255, 255, 255, 0.2) 0%,
+    rgba(255, 255, 255, 0.03) 34%,
+    rgba(0, 0, 0, 0.18) 100%
+  );
+  opacity: calc(0.28 + var(--cover-shade, 0) * 0.52);
+  pointer-events: none;
+}
+
+.book-back {
+  width: var(--d);
+  height: var(--H);
+  left: calc((var(--ws) - var(--d)) / 2);
+  transform: rotateY(-90deg) translateZ(calc(var(--ws) / 2));
+  background: var(--surface-3);
+  border-radius: 3px 1px 1px 3px;
+}
+
+.book-pages {
+  width: var(--ws);
+  height: calc(var(--H) - 6px);
+  top: 3px;
+  transform: rotateY(180deg) translateZ(calc(var(--d) / 2 - 2px));
+  background: repeating-linear-gradient(
+    90deg,
+    var(--paper-edge) 0px,
+    var(--paper-edge) 2px,
+    var(--paper-edge-line) 2px,
+    var(--paper-edge-line) 3px
+  );
+}
+
+.book-top-edge {
+  width: var(--ws);
+  height: var(--d);
+  top: calc((var(--d) / -2) + 2px);
+  transform: rotateX(90deg);
+  background: repeating-linear-gradient(
+    90deg,
+    var(--paper-edge) 0px,
+    var(--paper-edge) 2px,
+    var(--paper-edge-line) 2px,
+    var(--paper-edge-line) 3px
+  );
+}
+
+.book-floor-shadow {
+  position: absolute;
+  left: 50%;
+  bottom: -14px;
+  width: calc(var(--ws) * 1.55);
+  height: 22px;
+  margin-left: calc(var(--ws) * -0.775);
+  border-radius: 50%;
+  background: radial-gradient(ellipse at center, var(--book-shadow) 0%, transparent 72%);
+  transform: rotateX(90deg) translateZ(-6px);
+  pointer-events: none;
+  opacity: var(--shadow-opacity, 0.45);
+}
+
+/* Custom Cursor (Desktop fine pointer only) */
+@media (pointer: fine) {
+  .custom-cursor-active,
+  .custom-cursor-active * {
+    cursor: none !important;
+  }
+}
+
+/* Reduced Motion */
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .ambient-light {
+    transition: none;
+    transform: none !important;
+  }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Subtle custom scrollbar */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--bg);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--muted);
+}

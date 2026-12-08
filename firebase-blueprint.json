@@ -1,0 +1,160 @@
+{
+  "entities": {
+    "Book": {
+      "title": "Book",
+      "description": "Published or draft digital ebook catalog entry priced in INR",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "author": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "categoryId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "description": { "type": "string", "maxLength": 1000 },
+        "price": { "type": "number" },
+        "currency": { "type": "string", "enum": ["INR"] },
+        "published": { "type": "boolean" },
+        "available": { "type": "boolean" },
+        "featured": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["id", "title", "author", "categoryId", "price", "currency", "published", "available"]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Storefront editorial book category",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "slug": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "sortOrder": { "type": "number" }
+      },
+      "required": ["id", "name", "slug"]
+    },
+    "HomepageContent": {
+      "title": "HomepageContent",
+      "description": "Admin-managed editorial storefront content and design studio live settings",
+      "type": "object",
+      "properties": {
+        "heroLabel": { "type": "string", "maxLength": 120 },
+        "heroHeading": { "type": "string", "maxLength": 200 },
+        "heroSubtitle": { "type": "string", "maxLength": 500 },
+        "promoBannerEnabled": { "type": "boolean" },
+        "promoBannerText": { "type": "string", "maxLength": 240 }
+      },
+      "required": ["heroLabel", "heroHeading", "heroSubtitle"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private customer profile isolated to owner and admin with admin-controlled membershipStatus",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 180 },
+        "membershipStatus": { "type": "string", "enum": ["pending", "approved", "rejected", "suspended"] },
+        "createdAt": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["uid", "name", "email", "membershipStatus", "createdAt"]
+    },
+    "MembershipRequest": {
+      "title": "MembershipRequest",
+      "description": "Member registration request reviewed by administrators",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 180 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected", "suspended"] },
+        "requestedAt": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["userId", "name", "email", "status", "requestedAt"]
+    },
+    "WishlistItem": {
+      "title": "WishlistItem",
+      "description": "User saved wishlist reference to a book",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "bookId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["userId", "bookId", "createdAt"]
+    },
+    "BookReview": {
+      "title": "BookReview",
+      "description": "Public reader review authored by a verified user",
+      "type": "object",
+      "properties": {
+        "bookId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "rating": { "type": "number" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "comment": { "type": "string", "minLength": 1, "maxLength": 1200 },
+        "createdAt": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["bookId", "userId", "userName", "rating", "title", "comment", "createdAt"]
+    },
+    "PaymentConfigStatus": {
+      "title": "PaymentConfigStatus",
+      "description": "Non-secret Razorpay gateway mode and verification status (NEVER stores API secrets)",
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "mode": { "type": "string", "enum": ["test", "live"] },
+        "currency": { "type": "string", "enum": ["INR"] },
+        "updatedAt": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["enabled", "mode", "currency", "updatedAt"]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Server-managed RBAC administrator role assignment",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "role": { "type": "string", "enum": ["owner", "admin", "editor", "support"] }
+      },
+      "required": ["uid", "role"]
+    }
+  },
+  "firestore": {
+    "/books/{bookId}": {
+      "schema": { "$ref": "#/entities/Book" },
+      "description": "Public published book catalog mirror for real-time storefront synchronization"
+    },
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/Category" },
+      "description": "Public storefront categories"
+    },
+    "/siteContent/{docId}": {
+      "schema": { "$ref": "#/entities/HomepageContent" },
+      "description": "Public homepage editorial copy and Website Design Studio settings"
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private customer profile (strictly isolated to owner or admin; membershipStatus is admin-only)"
+    },
+    "/users/{userId}/wishlist/{bookId}": {
+      "schema": { "$ref": "#/entities/WishlistItem" },
+      "description": "User-scoped saved books"
+    },
+    "/membershipRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/MembershipRequest" },
+      "description": "Admin-reviewed membership approval queue"
+    },
+    "/reviews/{reviewId}": {
+      "schema": { "$ref": "#/entities/BookReview" },
+      "description": "Verified customer book reviews"
+    },
+    "/paymentConfigurationStatus/{docId}": {
+      "schema": { "$ref": "#/entities/PaymentConfigStatus" },
+      "description": "Admin-only non-secret Razorpay gateway configuration metadata"
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Trusted admin role records"
+    }
+  }
+}

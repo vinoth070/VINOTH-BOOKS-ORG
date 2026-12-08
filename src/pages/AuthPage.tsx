@@ -80,3 +80,4 @@
   }, []);
 
   const pwStrength = passwordStrength(password);
+ 

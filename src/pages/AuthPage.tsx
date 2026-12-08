@@ -40,7 +40,14 @@
       try {
         const result = await getGoogleRedirectResult();
 
-        if (!result || cancelled) return;
+        if (cancelled) return;
+
+        if (!result) {
+          setError(
+            'Google sign-in returned without an authentication result. Please try again.'
+          );
+          return;
+        }
 
         setGoogleBusy(true);
 

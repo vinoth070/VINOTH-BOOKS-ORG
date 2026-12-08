@@ -1,5 +1,14 @@
+
 import { initializeApp, type FirebaseApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider, signInWithPopup, signOut as fbSignOut, type Auth } from 'firebase/auth';
+import {
+  getAuth,
+  GoogleAuthProvider,
+  signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
+  signOut as fbSignOut,
+  type Auth,
+} from 'firebase/auth';
 import {
   getFirestore,
   doc,
@@ -79,12 +88,14 @@ export function handleFirestoreError(
     operationType,
     path,
   };
+
   console.error('Firestore Error: ', JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));
 }
 
 export async function testFirestoreConnection(): Promise<boolean> {
   if (!db) return false;
+
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
     return true;
@@ -97,22 +108,83 @@ export async function testFirestoreConnection(): Promise<boolean> {
   }
 }
 
-export async function signInWithGoogleFirebase() {
+export type GoogleSignInResult = {
+  idToken: string;
+  uid: string;
+  email: string;
+  name: string;
+  photoURL?: string;
+  emailVerified: boolean;
+};
+
+function isMobileBrowser(): boolean {
+  if (typeof window === 'undefined') return false;
+
+  return (
+    /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
+    window.matchMedia('(max-width: 767px)').matches
+  );
+}
+
+function createGoogleResult(user: {
+  getIdToken: () => Promise<string>;
+  uid: string;
+  email: string | null;
+  displayName: string | null;
+  photoURL: string | null;
+  emailVerified: boolean;
+}): Promise<GoogleSignInResult> {
+  return user.getIdToken().then((idToken) => ({
+    idToken,
+    uid: user.uid,
+    email: user.email || '',
+    name: user.displayName || user.email?.split('@')[0] || 'Reader',
+    photoURL: user.photoURL || undefined,
+    emailVerified: user.emailVerified,
+  }));
+}
+
+export async function signInWithGoogleFirebase(): Promise<
+  { redirecting: true } | ({ redirecting: false } & GoogleSignInResult)
+> {
   if (!auth) {
     throw new Error('Firebase Authentication is not available in this environment.');
   }
+
   const provider = new GoogleAuthProvider();
   provider.setCustomParameters({ prompt: 'select_account' });
+
+  if (isMobileBrowser()) {
+    await signInWithRedirect(auth, provider);
+    return { redirecting: true };
+  }
+
   const result = await signInWithPopup(auth, provider);
-  const idToken = await result.user.getIdToken();
+
   return {
-    idToken,
-    uid: result.user.uid,
-    email: result.user.email || '',
-    name: result.user.displayName || result.user.email?.split('@')[0] || 'Reader',
-    photoURL: result.user.photoURL || undefined,
-    emailVerified: result.user.emailVerified,
+    redirecting: false,
+    ...(await createGoogleResult(result.user)),
   };
+}
+
+let redirectResultPromise: Promise<GoogleSignInResult | null> | null = null;
+
+export function getGoogleRedirectResult(): Promise<GoogleSignInResult | null> {
+  if (!auth) return Promise.resolve(null);
+
+  if (!redirectResultPromise) {
+    redirectResultPromise = getRedirectResult(auth)
+      .then(async (result) => {
+        if (!result) return null;
+        return createGoogleResult(result.user);
+      })
+      .catch((error) => {
+        redirectResultPromise = null;
+        throw error;
+      });
+  }
+
+  return redirectResultPromise;
 }
 
 export async function signOutFirebase(): Promise<void> {
@@ -139,7 +211,9 @@ export async function syncPublicBookToFirestore(book: {
   updatedAt: string;
 }): Promise<void> {
   if (!db || !auth?.currentUser) return;
+
   const path = `books/${book.id}`;
+
   try {
     await setDoc(doc(db, 'books', book.id), {
       id: book.id,
@@ -161,6 +235,7 @@ export async function syncPublicBookToFirestore(book: {
 
 export async function removePublicBookFromFirestore(bookId: string): Promise<void> {
   if (!db || !auth?.currentUser) return;
+
   try {
     await deleteDoc(doc(db, 'books', bookId));
   } catch (err) {
@@ -170,8 +245,10 @@ export async function removePublicBookFromFirestore(bookId: string): Promise<voi
 
 export function subscribePublishedBooksSignal(onChange: () => void): Unsubscribe {
   if (!db) return () => {};
+
   const q = query(collection(db, 'books'), where('published', '==', true), limit(50));
   let initial = true;
+
   return onSnapshot(
     q,
     () => {
@@ -182,11 +259,9 @@ export function subscribePublishedBooksSignal(onChange: () => void): Unsubscribe
       onChange();
     },
     (error) => {
-      // Do not crash public visitors if Firestore rules aren't yet deployed
       console.warn('Firestore live sync listener notice:', error.message);
     }
   );
 }
 
-// Run startup connectivity check once on boot
 void testFirestoreConnection();

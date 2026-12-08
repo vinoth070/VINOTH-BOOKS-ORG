@@ -24,7 +24,7 @@ import type { PublicUser } from '../types';
 import { ThemeToggle } from '../components/ui/ThemeToggle';
 
 type AuthMode = 'signin' | 'signup' | 'forgot-password' | 'admin-login' | 'invite';
-
+const GOOGLE_REDIRECT_MODE_KEY = 'vinoth-books-google-redirect-mode';
 function passwordStrength(pw: string): { score: number; label: string } {
   let score = 0;
   if (pw.length >= 8) score++;
@@ -310,23 +310,59 @@ export function AuthPage({ mode }: { mode: AuthMode }) {
   };
 
   // Google Sign-In: supports both popup and mobile redirect flows.
-  const handleGoogleSignIn = async () => {
-    setError(null);
-    setGoogleBusy(true);
+ const handleGoogleSignIn = async () => {
+  setError(null);
+  setGoogleBusy(true);
 
+  try {
+    // Preserve the current login page before mobile redirect.
     try {
-      const result = await signInWithGoogleFirebase();
+      sessionStorage.setItem(GOOGLE_REDIRECT_MODE_KEY, mode);
+    } catch {
+      // Continue sign-in even if session storage is unavailable.
+    }
 
-      // Mobile redirect has started; finish sign-in after returning.
-      if (result.redirecting) return;
+    const result = await signInWithGoogleFirebase();
 
-      const res = await apiRequest<{ token: string; user: PublicUser }>(
-        '/api/auth/google',
-        {
-          method: 'POST',
-          body: JSON.stringify({ idToken: result.idToken }),
-        }
+    // Keep the saved mode when mobile redirect is in progress.
+    if (result.redirecting) return;
+
+    // Popup login: remove the saved mode.
+    try {
+      sessionStorage.removeItem(GOOGLE_REDIRECT_MODE_KEY);
+    } catch {
+      // Ignore storage errors.
+    }
+
+    const res = await apiRequest<{ token: string; user: PublicUser }>(
+      '/api/auth/google',
+      {
+        method: 'POST',
+        body: JSON.stringify({ idToken: result.idToken }),
+      }
+    );
+
+    if (mode === 'admin-login' && !isStaffUser(res.user)) {
+      throw new Error(
+        `Google account (${res.user.email}) is not assigned an administrator role.`
       );
+    }
+
+    setAuthenticatedSession(res.token, res.user);
+    notify(`Signed in with Google as ${res.user.name}.`, 'success');
+    completeSignInRouting(res.user);
+  } catch (err) {
+    try {
+      sessionStorage.removeItem(GOOGLE_REDIRECT_MODE_KEY);
+    } catch {
+      // Ignore storage errors.
+    }
+
+    setError(err instanceof Error ? err.message : 'Google sign-in failed.');
+  } finally {
+    setGoogleBusy(false);
+  }
+};
 
       if (mode === 'admin-login' && !isStaffUser(res.user)) {
         throw new Error(

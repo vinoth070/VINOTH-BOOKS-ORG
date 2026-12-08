@@ -6,7 +6,7 @@ import path from 'path';
 import { defineConfig } from 'vite';
 
 export default defineConfig(() => ({
-  base: '/VINOTH-BOOKS-ORG/',
+  base: '/',
 
   plugins: [
     react(),

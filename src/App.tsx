@@ -5,6 +5,7 @@ import { AppProvider, useApp } from './app/providers/AppProvider';
 import { CinematicBackground } from './components/background/CinematicBackground';
 import { CustomCursor } from './components/ui/CustomCursor';
 import { ToastStack } from './components/ui/ToastStack';
+import { OfflineNotice } from './components/pwa/OfflineNotice';
 import { Navbar } from './components/navigation/Navbar';
 import { Footer } from './components/navigation/Footer';
 import { SearchOverlay } from './components/navigation/SearchOverlay';
@@ -139,6 +140,7 @@ function AppShell() {
         />
       )}
       <ToastStack />
+      <OfflineNotice />
     </div>
   );
 }

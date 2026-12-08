@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#0A131D" />
+    <title>Offline — VINOTH BOOKS</title>
+    <link rel="icon" href="/favicon.ico" sizes="any" />
+    <style>
+      :root {
+        color-scheme: dark;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        background: #0a131d;
+        color: #ede6dc;
+        font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      }
+      .card {
+        width: 100%;
+        max-width: 440px;
+        padding: 36px 28px;
+        border: 1px solid rgba(237, 230, 220, 0.16);
+        background: #131c26;
+        text-align: center;
+      }
+      .logo {
+        width: 84px;
+        height: 84px;
+        border-radius: 14px;
+        object-fit: cover;
+        border: 1px solid rgba(212, 174, 106, 0.35);
+      }
+      .brand {
+        margin: 16px 0 0;
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.2em;
+        text-transform: uppercase;
+        color: #d4ae6a;
+      }
+      h1 {
+        margin: 10px 0 0;
+        font-family: Georgia, "Times New Roman", serif;
+        font-size: 26px;
+        font-weight: 600;
+        color: #f8f3ec;
+      }
+      p {
+        margin: 12px 0 0;
+        font-size: 14px;
+        line-height: 1.6;
+        color: #a49a90;
+      }
+      .btn {
+        margin-top: 24px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-height: 44px;
+        padding: 0 24px;
+        border: 0;
+        background: #d2372a;
+        color: #fffcf6;
+        font-size: 12px;
+        font-weight: 600;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+        cursor: pointer;
+      }
+      .btn:hover {
+        background: #b82b20;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="card">
+      <img class="logo" src="/pwa-192x192.png" alt="VINOTH BOOKS" width="84" height="84" />
+      <p class="brand">VINOTH BOOKS</p>
+      <h1>You Are Currently Offline</h1>
+      <p>
+        Please reconnect to the internet to browse the live catalog, sign in, access your reader
+        library, complete purchases, or download protected digital editions.
+      </p>
+      <button class="btn" type="button" onclick="window.location.reload()">Try Again</button>
+    </main>
+  </body>
+</html>

@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { useApp, type AppView } from '../../app/providers/AppProvider';
 import { ThemeToggle } from '../ui/ThemeToggle';
+import { PWAInstallButton } from '../pwa/PWAInstallButton';
 
 export function Navbar() {
   const {
@@ -166,6 +167,8 @@ export function Navbar() {
               <Search size={15} />
             </button>
 
+            <PWAInstallButton variant="desktop" />
+
             <div className="hidden md:block">
               <ThemeToggle compact />
             </div>
@@ -315,8 +318,9 @@ export function Navbar() {
                 </nav>
               </div>
 
-              {/* Drawer Footer: Account & Authentication Actions */}
+              {/* Drawer Footer: Install App, Account & Authentication Actions */}
               <div className="mt-6 space-y-3 border-t border-[var(--border)] pt-5">
+                <PWAInstallButton variant="mobile" onAction={() => setMobileOpen(false)} />
                 {user ? (
                   <>
                     <button

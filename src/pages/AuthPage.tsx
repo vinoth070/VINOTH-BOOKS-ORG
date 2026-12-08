@@ -364,21 +364,7 @@ export function AuthPage({ mode }: { mode: AuthMode }) {
   }
 };
 
-      if (mode === 'admin-login' && !isStaffUser(res.user)) {
-        throw new Error(
-          `Google account (${res.user.email}) is not assigned an administrator role.`
-        );
-      }
-
-      setAuthenticatedSession(res.token, res.user);
-      notify(`Signed in with Google as ${res.user.name}.`, 'success');
-      completeSignInRouting(res.user);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Google sign-in failed.');
-    } finally {
-      setGoogleBusy(false);
-    }
-  };
+      
 
   // Complete Google redirect sign-in after the browser returns to this page.
   useEffect(() => {

@@ -1,3 +1,4 @@
+
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import type {
   Announcement,
@@ -53,7 +54,6 @@ interface AppContextValue {
   setAdminSection: (section: string) => void;
   inviteToken: string | null;
 
-  // Storefront Data
   books: Book[];
   categories: Category[];
   homepage: HomepageContent | null;
@@ -63,7 +63,6 @@ interface AppContextValue {
   storeError: string | null;
   refreshStorefront: () => Promise<void>;
 
-  // Auth & Customer Data
   user: PublicUser | null;
   authStatus: {
     ownerClaimed: boolean;
@@ -90,7 +89,6 @@ interface AppContextValue {
   readingProgress: Record<string, ReadingProgressRecord>;
   updateReadingProgress: (bookId: string, currentPage: number, totalPages: number) => Promise<void>;
 
-  // Cart & Post-Auth Intent
   cart: CartItem[];
   cartOpen: boolean;
   setCartOpen: (open: boolean) => void;
@@ -101,7 +99,6 @@ interface AppContextValue {
   setPendingCheckoutBook: (book: Book | null) => void;
   startBuyNow: (book: Book) => void;
 
-  // Global Overlays
   searchOpen: boolean;
   setSearchOpen: (open: boolean) => void;
   activeDetailBook: Book | null;
@@ -111,7 +108,6 @@ interface AppContextValue {
   sampleReaderBook: Book | null;
   setSampleReaderBook: (book: Book | null) => void;
 
-  // Toasts
   toasts: ToastNotice[];
   notify: (message: string, tone?: 'info' | 'success' | 'error') => void;
   dismissToast: (id: string) => void;
@@ -120,17 +116,31 @@ interface AppContextValue {
 const AppContext = createContext<AppContextValue | null>(null);
 
 const CART_STORAGE_KEY = 'vinoth-books-cart-ids';
+const GOOGLE_REDIRECT_MODE_KEY = 'vinoth-books-google-redirect-mode';
 
 function detectInitialInvite(): { view: AppView; token: string | null } {
   try {
     const params = new URLSearchParams(window.location.search);
     const token = params.get('token');
+
     if (window.location.pathname.startsWith('/invite') && token) {
       return { view: 'invite', token };
     }
+
+    const savedMode = sessionStorage.getItem(GOOGLE_REDIRECT_MODE_KEY);
+
+    if (
+      savedMode === 'signin' ||
+      savedMode === 'signup' ||
+      savedMode === 'admin-login'
+    ) {
+      sessionStorage.removeItem(GOOGLE_REDIRECT_MODE_KEY);
+      return { view: savedMode, token: null };
+    }
   } catch {
-    // Ignore
+    // Ignore storage errors
   }
+
   return { view: 'home', token: null };
 }
 
@@ -271,7 +281,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  // Initial load + Live Cross-Device Real-Time Synchronization (SSE + Firestore signal)
   useEffect(() => {
     void refreshStorefront();
     void refreshAuthStatus();
@@ -309,7 +318,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
   }, [refreshStorefront, refreshAuthStatus]);
 
-  // Restore saved cart book IDs once books load
   useEffect(() => {
     if (restoredCartRef.current || books.length === 0) return;
     restoredCartRef.current = true;
@@ -330,7 +338,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, [books]);
 
-  // Sync cart book prices/availability if catalog updates live from Admin
   useEffect(() => {
     if (books.length === 0) return;
     setCart((prev) =>
@@ -343,7 +350,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     );
   }, [books]);
 
-  // Persist cart book IDs
   useEffect(() => {
     try {
       localStorage.setItem(CART_STORAGE_KEY, JSON.stringify(cart.map((c) => c.book.id)));

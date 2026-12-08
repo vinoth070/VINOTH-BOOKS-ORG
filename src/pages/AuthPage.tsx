@@ -16,7 +16,10 @@ import {
 } from 'lucide-react';
 import { useApp } from '../app/providers/AppProvider';
 import { apiRequest } from '../services/api/client';
-import { signInWithGoogleFirebase } from '../services/firebase/client';
+import {
+  signInWithGoogleFirebase,
+  getGoogleRedirectResult,
+} from '../services/firebase/client';
 import type { PublicUser } from '../types';
 import { ThemeToggle } from '../components/ui/ThemeToggle';
 

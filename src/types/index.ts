@@ -2,6 +2,10 @@ export type UserRole = 'customer' | 'support' | 'editor' | 'admin' | 'owner';
 
 export type MembershipStatus = 'pending' | 'approved' | 'rejected' | 'suspended';
 
+export type CreatorMembershipStatus = 'none' | 'pending' | 'approved' | 'rejected';
+
+export type SupportTicketStatus = 'open' | 'in_progress' | 'resolved';
+
 export type BookFileFormat = 'PDF' | 'EPUB';
 
 export type CoverStylePreset =
@@ -58,6 +62,7 @@ export interface Book {
   salesCount: number;
   seoTitle?: string;
   seoDescription?: string;
+  creatorUserId?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -89,6 +94,11 @@ export interface PublicUser {
   phone?: string;
   role: UserRole;
   membershipStatus: MembershipStatus;
+  creatorMembershipStatus?: CreatorMembershipStatus;
+  creatorPenName?: string;
+  creatorApplicationNote?: string;
+  creatorRequestedAt?: string;
+  creatorApprovedAt?: string;
   membershipTier?: string;
   emailVerified: boolean;
   authProvider: 'password' | 'google' | 'admin_invite';
@@ -110,11 +120,37 @@ export interface MembershipRequest {
   phone?: string;
   emailVerified: boolean;
   status: MembershipStatus;
+  requestType?: 'creator_membership' | 'reader_membership';
+  penName?: string;
+  applicationNote?: string;
   requestedAt: string;
   reviewedAt?: string;
   reviewedBy?: string;
   internalNote?: string;
-  source: 'self_registration' | 'admin_created' | 'google_signin';
+  source: 'self_registration' | 'admin_created' | 'google_signin' | 'creator_application';
+}
+
+export interface SupportMessage {
+  id: string;
+  senderId: string;
+  senderName: string;
+  senderEmail: string;
+  senderRole: 'reader' | 'admin';
+  body: string;
+  createdAt: string;
+}
+
+export interface SupportConversation {
+  id: string;
+  userId: string;
+  readerName: string;
+  readerEmail: string;
+  subject: string;
+  status: SupportTicketStatus;
+  lastMessageBy: 'reader' | 'admin';
+  messages: SupportMessage[];
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface MembershipEvent {

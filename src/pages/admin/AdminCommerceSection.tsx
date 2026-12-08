@@ -135,12 +135,13 @@ export function AdminCommerceSection({
 
   const handleMembershipDecision = async (
     userId: string,
-    decision: 'approve' | 'reject' | 'suspend' | 'restore'
+    decision: 'approve' | 'reject' | 'suspend' | 'restore',
+    scope?: 'creator' | 'account'
   ) => {
     try {
       const res = await apiRequest<{ message: string }>(`/api/admin/membership/${userId}/decision`, {
         method: 'POST',
-        body: { decision, internalNote: decisionNote[userId] || undefined },
+        body: { decision, scope, internalNote: decisionNote[userId] || undefined },
       });
       notify(res.message, 'success');
       onMembershipChanged();
@@ -371,64 +372,111 @@ export function AdminCommerceSection({
     );
   }
 
-  /* -------------------- MEMBERSHIP REQUESTS -------------------- */
+  /* -------------------- BOOK CREATOR MEMBERSHIP REQUESTS -------------------- */
   if (section === 'membership') {
-    const pendingList = customers.filter(
-      (c) => c.role === 'customer' && c.membershipStatus === 'pending'
+    const pendingCreatorRequests = requests.filter(
+      (r) => r.status === 'pending' && r.requestType === 'creator_membership'
     );
-    const otherRequests = customers.filter(
-      (c) => c.role === 'customer' && c.membershipStatus !== 'pending'
+    const pendingCreatorUserIds = new Set(pendingCreatorRequests.map((r) => r.userId));
+    const fallbackPendingCreators = customers
+      .filter(
+        (c) =>
+          c.role === 'customer' &&
+          c.creatorMembershipStatus === 'pending' &&
+          !pendingCreatorUserIds.has(c.id)
+      )
+      .map(
+        (c): MembershipRequest => ({
+          id: `fallback_${c.id}`,
+          userId: c.id,
+          name: c.name,
+          email: c.email,
+          phone: c.phone,
+          emailVerified: c.emailVerified,
+          status: 'pending',
+          requestType: 'creator_membership',
+          penName: c.creatorPenName || c.name,
+          applicationNote: c.creatorApplicationNote,
+          requestedAt: c.creatorRequestedAt || c.createdAt,
+          source: 'creator_application',
+        })
+      );
+
+    const creatorQueue = [...pendingCreatorRequests, ...fallbackPendingCreators];
+    const reviewedCreatorRequests = requests.filter(
+      (r) => r.requestType === 'creator_membership' && r.status !== 'pending'
     );
 
     return (
       <div className="space-y-8">
         <div className="border border-[var(--border-strong)] bg-[var(--surface)] p-6">
-          <div className="flex items-center justify-between border-b border-[var(--border)] pb-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] pb-4">
             <div>
-              <h2 className="font-editorial text-2xl font-semibold text-[var(--text-strong)]">
-                Pending Membership Queue ({pendingList.length})
+              <span className="font-mono-tabular text-[10px] font-semibold tracking-[0.16em] text-[var(--accent)] uppercase">
+                Book Creator Membership Queue
+              </span>
+              <h2 className="font-editorial mt-0.5 text-2xl font-semibold text-[var(--text-strong)]">
+                Pending Book Creator Membership Requests ({creatorQueue.length})
               </h2>
-              <p className="text-xs text-[var(--muted)]">
-                Approving a member unlocks checkout &amp; INR purchasing. It never auto-grants paid books.
+              <p className="mt-1 text-xs text-[var(--muted)]">
+                Normal reader sign-in and registration do not require admin approval. Only readers
+                who explicitly apply to become a Book Creator appear here. Approving grants
+                permission to create and publish books; rejecting keeps their normal reader account
+                unchanged.
               </p>
             </div>
           </div>
 
-          {pendingList.length === 0 ? (
+          {creatorQueue.length === 0 ? (
             <div className="py-10 text-center text-sm text-[var(--muted)]">
-              All membership requests have been reviewed.
+              No pending Book Creator Membership requests right now.
             </div>
           ) : (
             <div className="mt-4 space-y-3">
-              {pendingList.map((member) => {
-                const req = requests.find((r) => r.userId === member.id);
+              {creatorQueue.map((reqItem) => {
+                const member = customers.find((c) => c.id === reqItem.userId);
                 return (
                   <div
-                    key={member.id}
+                    key={reqItem.id}
                     className="flex flex-col justify-between gap-4 border border-[var(--border)] bg-[var(--surface-elevated)] p-4 lg:flex-row lg:items-center"
                   >
-                    <div>
+                    <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <p className="font-semibold text-[var(--text-strong)]">{member.name}</p>
-                        <span className="font-mono-tabular text-xs text-[var(--muted)]">
-                          {member.email}
+                        <span className="border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-semibold tracking-wider text-[var(--accent)] uppercase">
+                          Book Creator Membership Request
                         </span>
-                        {member.phone && (
+                        <p className="font-semibold text-[var(--text-strong)]">{reqItem.name}</p>
+                        <span className="font-mono-tabular text-xs text-[var(--muted)]">
+                          {reqItem.email}
+                        </span>
+                        {reqItem.phone && (
                           <span className="font-mono-tabular text-xs text-[var(--muted)]">
-                            · {member.phone}
+                            · {reqItem.phone}
                           </span>
                         )}
                       </div>
-                      <p className="mt-1 text-[11px] text-[var(--muted)]">
-                        Requested {new Date(member.createdAt).toLocaleString('en-IN')} · Source:{' '}
-                        {req?.source || member.authProvider} · Email:{' '}
-                        {member.emailVerified ? 'Verified' : 'Unverified'}
+                      {reqItem.penName && reqItem.penName !== reqItem.name && (
+                        <p className="mt-1 text-xs text-[var(--text)]">
+                          Pen / Author Name:{' '}
+                          <strong className="text-[var(--text-strong)]">{reqItem.penName}</strong>
+                        </p>
+                      )}
+                      {reqItem.applicationNote && (
+                        <p className="mt-1.5 border-l-2 border-[var(--accent)]/50 pl-3 text-xs leading-relaxed text-[var(--text)]">
+                          {reqItem.applicationNote}
+                        </p>
+                      )}
+                      <p className="mt-1.5 text-[11px] text-[var(--muted)]">
+                        Submitted {new Date(reqItem.requestedAt).toLocaleString('en-IN')} · Email:{' '}
+                        {(member?.emailVerified ?? reqItem.emailVerified)
+                          ? 'Verified'
+                          : 'Unverified'}
                       </p>
                       <input
                         type="text"
-                        value={decisionNote[member.id] || ''}
+                        value={decisionNote[reqItem.userId] || ''}
                         onChange={(e) =>
-                          setDecisionNote({ ...decisionNote, [member.id]: e.target.value })
+                          setDecisionNote({ ...decisionNote, [reqItem.userId]: e.target.value })
                         }
                         placeholder="Optional internal note (private to staff)..."
                         className="mt-2 w-full max-w-md border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs"
@@ -437,15 +485,19 @@ export function AdminCommerceSection({
                     <div className="flex flex-wrap gap-2">
                       <button
                         type="button"
-                        onClick={() => void handleMembershipDecision(member.id, 'approve')}
+                        onClick={() =>
+                          void handleMembershipDecision(reqItem.userId, 'approve', 'creator')
+                        }
                         className="inline-flex items-center gap-1.5 bg-emerald-600 px-4 py-2 text-xs font-semibold tracking-wider text-white uppercase hover:bg-emerald-700"
                       >
                         <CheckCircle2 size={13} />
-                        Approve
+                        Approve Creator
                       </button>
                       <button
                         type="button"
-                        onClick={() => void handleMembershipDecision(member.id, 'reject')}
+                        onClick={() =>
+                          void handleMembershipDecision(reqItem.userId, 'reject', 'creator')
+                        }
                         className="inline-flex items-center gap-1.5 border border-[var(--accent)] px-4 py-2 text-xs font-semibold tracking-wider text-[var(--accent)] uppercase hover:bg-[var(--accent-soft)]"
                       >
                         <XCircle size={13} />
@@ -462,26 +514,31 @@ export function AdminCommerceSection({
         {/* Recent Membership Audit Timeline */}
         <div className="border border-[var(--border)] bg-[var(--surface)] p-6">
           <h3 className="font-editorial text-xl font-semibold text-[var(--text-strong)]">
-            Recent Membership Decisions ({otherRequests.length} Reviewed · {events.length} Events)
+            Recent Membership Decisions ({reviewedCreatorRequests.length} Creator Decisions ·{' '}
+            {events.length} Events)
           </h3>
           <div className="mt-4 space-y-2 text-xs">
-            {events.slice(0, 12).map((ev) => (
-              <div
-                key={ev.id}
-                className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] py-2"
-              >
-                <span>
-                  <strong className="text-[var(--text-strong)]">{ev.actorEmail}</strong> transitioned
-                  member <span className="font-mono-tabular">{ev.userId}</span> from{' '}
-                  <span className="uppercase">{ev.fromStatus}</span> →{' '}
-                  <strong className="text-[var(--accent)] uppercase">{ev.toStatus}</strong>
-                  {ev.note ? ` · "${ev.note}"` : ''}
-                </span>
-                <span className="font-mono-tabular text-[11px] text-[var(--muted)]">
-                  {new Date(ev.createdAt).toLocaleString('en-IN')}
-                </span>
-              </div>
-            ))}
+            {events.length === 0 ? (
+              <p className="text-[var(--muted)]">No membership decisions logged yet.</p>
+            ) : (
+              events.slice(0, 12).map((ev) => (
+                <div
+                  key={ev.id}
+                  className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] py-2"
+                >
+                  <span>
+                    <strong className="text-[var(--text-strong)]">{ev.actorEmail}</strong>{' '}
+                    transitioned member <span className="font-mono-tabular">{ev.userId}</span> from{' '}
+                    <span className="uppercase">{ev.fromStatus}</span> →{' '}
+                    <strong className="text-[var(--accent)] uppercase">{ev.toStatus}</strong>
+                    {ev.note ? ` · "${ev.note}"` : ''}
+                  </span>
+                  <span className="font-mono-tabular text-[11px] text-[var(--muted)]">
+                    {new Date(ev.createdAt).toLocaleString('en-IN')}
+                  </span>
+                </div>
+              ))
+            )}
           </div>
         </div>
       </div>
@@ -561,9 +618,19 @@ export function AdminCommerceSection({
                       <span className="mr-1.5 border border-[var(--border-strong)] px-2 py-0.5 text-[10px] font-semibold uppercase">
                         {m.role}
                       </span>
-                      <span className="border border-[var(--border)] px-2 py-0.5 text-[10px] font-semibold text-[var(--accent)] uppercase">
+                      <span className="mr-1.5 border border-[var(--border)] px-2 py-0.5 text-[10px] font-semibold text-[var(--accent)] uppercase">
                         {m.membershipStatus}
                       </span>
+                      {m.role === 'customer' && m.creatorMembershipStatus === 'approved' && (
+                        <span className="border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 uppercase dark:text-emerald-300">
+                          Book Creator
+                        </span>
+                      )}
+                      {m.role === 'customer' && m.creatorMembershipStatus === 'pending' && (
+                        <span className="border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-semibold text-amber-800 uppercase dark:text-amber-300">
+                          Creator Pending
+                        </span>
+                      )}
                     </td>
                     <td className="font-mono-tabular px-4 py-3">
                       {m.libraryCount} books ({m.orderCount} orders)

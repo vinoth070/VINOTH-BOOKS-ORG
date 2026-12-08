@@ -71,6 +71,7 @@ interface AppContextValue {
   authError: string | null;
   clearAuthError: () => void;
   membershipUpdateTick: number;
+  supportUpdateTick: number;
   authStatus: {
     ownerClaimed: boolean;
     ownerEmail: string;
@@ -170,6 +171,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [authLoading, setAuthLoading] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
   const [membershipUpdateTick, setMembershipUpdateTick] = useState(0);
+  const [supportUpdateTick, setSupportUpdateTick] = useState(0);
   const [authStatus, setAuthStatus] = useState<AppContextValue['authStatus']>(null);
 
   const [library, setLibrary] = useState<LibraryBookRecord[]>([]);
@@ -420,6 +422,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           } else if (parsed.type === 'membership') {
             setMembershipUpdateTick((prev) => prev + 1);
             void refreshUser();
+          } else if (parsed.type === 'support') {
+            setSupportUpdateTick((prev) => prev + 1);
           }
         } catch {
           // Ignore malformed event
@@ -691,6 +695,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         authError,
         clearAuthError,
         membershipUpdateTick,
+        supportUpdateTick,
         authStatus,
         setAuthenticatedSession,
         logout,

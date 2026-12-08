@@ -58,7 +58,7 @@ const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
 const sseClients = new Set<Response>();
 
 function broadcastPublicUpdate(
-  kind: 'catalog' | 'homepage' | 'settings' | 'announcements' | 'membership'
+  kind: 'catalog' | 'homepage' | 'settings' | 'announcements' | 'membership' | 'support'
 ) {
   const payload = `data: ${JSON.stringify({ type: kind, at: new Date().toISOString() })}\n\n`;
   for (const client of sseClients) {
@@ -268,6 +268,25 @@ function requireRoles(...allowed: UserRole[]) {
     }
     return next();
   };
+}
+
+function requireApprovedCreator(req: AuthRequest, res: Response, next: NextFunction) {
+  if (!req.authUser) {
+    return res.status(401).json({ error: 'Authentication required. Please sign in to continue.' });
+  }
+  if (req.authUser.status === 'suspended' || req.authUser.membershipStatus === 'suspended') {
+    return res.status(403).json({ error: 'Your account access is currently restricted.' });
+  }
+  if (ADMIN_ROLES.includes(req.authUser.role)) {
+    return next();
+  }
+  if (req.authUser.creatorMembershipStatus !== 'approved') {
+    return res.status(403).json({
+      error: 'Approved Book Creator Membership is required to create or publish books.',
+      creatorMembershipStatus: req.authUser.creatorMembershipStatus || 'none',
+    });
+  }
+  return next();
 }
 
 // =========================================================================
@@ -563,11 +582,72 @@ function recordMembershipTransition(
   user: StoredUser,
   actor: { id: string; email: string; role: UserRole },
   toStatus: MembershipStatus,
-  note?: string
+  note?: string,
+  scope: 'account' | 'creator' = 'account'
 ) {
   const store = getStore();
-  const fromStatus = user.membershipStatus || 'pending';
   const now = new Date().toISOString();
+
+  if (scope === 'creator' && (toStatus === 'approved' || toStatus === 'rejected')) {
+    const fromCreator = user.creatorMembershipStatus || 'none';
+    user.creatorMembershipStatus = toStatus;
+    if (toStatus === 'approved') {
+      user.creatorApprovedAt = now;
+      user.membershipTier = 'Approved Book Creator';
+      user.membershipStatus = 'approved';
+      user.approvedAt = user.approvedAt || now;
+    } else if (toStatus === 'rejected') {
+      // Rejecting Book Creator Membership must NEVER break normal reader permissions
+      if (user.membershipStatus !== 'suspended') {
+        user.membershipStatus = 'approved';
+      }
+      if (user.membershipTier === 'Approved Book Creator') {
+        user.membershipTier = 'Standard Reader';
+      }
+    }
+    if (note !== undefined && note.trim()) {
+      user.supportNotes = sanitizeText(note.trim());
+    }
+
+    const reqEntry = store.membershipRequests.find(
+      (r) => r.userId === user.id && r.requestType === 'creator_membership'
+    ) || store.membershipRequests.find((r) => r.userId === user.id);
+    if (reqEntry) {
+      reqEntry.status = toStatus;
+      reqEntry.reviewedAt = now;
+      reqEntry.reviewedBy = actor.email;
+      if (note !== undefined && note.trim()) {
+        reqEntry.internalNote = sanitizeText(note.trim());
+      }
+    }
+
+    store.membershipEvents.unshift({
+      id: generateId('mev'),
+      userId: user.id,
+      actorId: actor.id,
+      actorEmail: actor.email,
+      fromStatus: fromCreator === 'none' ? 'none' : fromCreator,
+      toStatus,
+      note: note
+        ? sanitizeText(`Book Creator Membership: ${note}`)
+        : `Book Creator Membership ${toStatus}.`,
+      createdAt: now,
+    });
+
+    appendAuditLog({
+      actorId: actor.id,
+      actorEmail: actor.email,
+      actorRole: actor.role,
+      action: `creator_membership.${toStatus}`,
+      targetType: 'member',
+      targetId: user.id,
+      summary: `Updated Book Creator Membership for ${user.email}: ${fromCreator} -> ${toStatus}`,
+      metadata: { fromStatus: fromCreator, toStatus },
+    });
+    return;
+  }
+
+  const fromStatus = user.membershipStatus || 'approved';
   user.membershipStatus = toStatus;
   if (toStatus === 'suspended') {
     user.status = 'suspended';
@@ -581,7 +661,6 @@ function recordMembershipTransition(
     user.supportNotes = sanitizeText(note.trim());
   }
 
-  // Update matching membership request
   const req = store.membershipRequests.find((r) => r.userId === user.id);
   if (req) {
     req.status = toStatus;
@@ -969,11 +1048,9 @@ async function startServer() {
 
     const now = new Date().toISOString();
     const isOwnerEmail = email === store.ownerEmail;
-    const initialMembershipStatus: MembershipStatus = isOwnerEmail
-      ? 'approved'
-      : store.settings.membership.requireApproval
-        ? 'pending'
-        : 'approved';
+    // Normal reader registration does NOT require admin approval and does NOT create a membership approval request.
+    // Admin approval is requested ONLY when a reader explicitly submits a Book Creator Membership application.
+    const initialMembershipStatus: MembershipStatus = 'approved';
 
     const verificationCode = generateVerificationCode();
     const user: StoredUser = {
@@ -983,51 +1060,20 @@ async function startServer() {
       phone: parsed.data.phone ? sanitizeText(parsed.data.phone) : undefined,
       role: isOwnerEmail ? 'owner' : 'customer',
       membershipStatus: initialMembershipStatus,
+      creatorMembershipStatus: isOwnerEmail ? 'approved' : 'none',
       membershipTier: isOwnerEmail ? 'Founder' : 'Standard Reader',
       emailVerified: isOwnerEmail,
       authProvider: 'password',
       status: 'active',
       passwordHash: hashPassword(parsed.data.password),
       emailVerificationCode: verificationCode,
-      approvedAt: initialMembershipStatus === 'approved' ? now : undefined,
+      approvedAt: now,
       createdAt: now,
       lastActiveAt: now,
     };
     store.users.push(user);
 
-    if (!isOwnerEmail) {
-      const existingReq = store.membershipRequests.find(
-        (r) => r.userId === user.id || r.email === user.email
-      );
-      if (!existingReq) {
-        store.membershipRequests.unshift({
-          id: generateId('mreq'),
-          userId: user.id,
-          name: user.name,
-          email: user.email,
-          phone: user.phone,
-          emailVerified: user.emailVerified,
-          status: initialMembershipStatus,
-          requestedAt: now,
-          source: 'self_registration',
-        });
-      }
-      store.membershipEvents.unshift({
-        id: generateId('mev'),
-        userId: user.id,
-        actorId: user.id,
-        actorEmail: user.email,
-        fromStatus: 'none',
-        toStatus: initialMembershipStatus,
-        note: 'Submitted membership registration request.',
-        createdAt: now,
-      });
-    }
-
     saveStore();
-    if (!isOwnerEmail) {
-      broadcastPublicUpdate('membership');
-    }
 
     const token = signToken({ uid: user.id, email: user.email, role: user.role });
     setSessionCookie(req, res, token);
@@ -1036,10 +1082,7 @@ async function startServer() {
       user: toPublicUser(user, false),
       verificationPreviewCode: verificationCode,
       membershipStatus: initialMembershipStatus,
-      message:
-        initialMembershipStatus === 'pending'
-          ? 'Your membership request has been submitted and is awaiting administrator approval.'
-          : 'Account created and approved. Welcome to VINOTH BOOKS.',
+      message: 'Account created successfully. Welcome to VINOTH BOOKS.',
     });
   });
 
@@ -1173,63 +1216,28 @@ async function startServer() {
       }
     }
 
-    let createdMembershipRequest = false;
-
     if (!user) {
       if (!isOwner && !store.settings.membership.registrationsOpen) {
-        return res.status(403).json({ error: 'New membership registrations are currently closed.' });
+        return res.status(403).json({ error: 'New reader registrations are currently closed.' });
       }
-      const initialStatus: MembershipStatus = isOwner
-        ? 'approved'
-        : store.settings.membership.requireApproval
-          ? 'pending'
-          : 'approved';
-
+      // Normal reader Google Sign-In does NOT require admin approval and does NOT create an admin approval request.
       user = {
         id: `usr_${verified.uid.slice(0, 14)}`,
         name: sanitizeText(verified.name),
         email: verified.email,
         role: isOwner ? 'owner' : 'customer',
-        membershipStatus: initialStatus,
+        membershipStatus: 'approved',
+        creatorMembershipStatus: isOwner ? 'approved' : 'none',
         membershipTier: isOwner ? 'Founder' : 'Standard Reader',
         emailVerified: true,
         authProvider: 'google',
         status: 'active',
         avatarUrl: verified.photoUrl,
-        approvedAt: initialStatus === 'approved' ? now : undefined,
+        approvedAt: now,
         createdAt: now,
         lastActiveAt: now,
       };
       store.users.push(user);
-
-      if (!isOwner) {
-        const existingReq = store.membershipRequests.find(
-          (r) => r.userId === user!.id || r.email === user!.email
-        );
-        if (!existingReq) {
-          store.membershipRequests.unshift({
-            id: generateId('mreq'),
-            userId: user.id,
-            name: user.name,
-            email: user.email,
-            emailVerified: true,
-            status: initialStatus,
-            requestedAt: now,
-            source: 'google_signin',
-          });
-          createdMembershipRequest = true;
-        }
-        store.membershipEvents.unshift({
-          id: generateId('mev'),
-          userId: user.id,
-          actorId: user.id,
-          actorEmail: user.email,
-          fromStatus: 'none',
-          toStatus: initialStatus,
-          note: 'Signed up via Google Sign-In.',
-          createdAt: now,
-        });
-      }
     } else {
       if (user.status === 'suspended' || user.membershipStatus === 'suspended') {
         return res.status(403).json({
@@ -1240,46 +1248,22 @@ async function startServer() {
       if (isOwner) {
         user.role = 'owner';
         user.membershipStatus = 'approved';
+        user.creatorMembershipStatus = 'approved';
       }
       user.emailVerified = true;
       user.avatarUrl = verified.photoUrl || user.avatarUrl;
       user.lastActiveAt = now;
-
-      // Ensure existing non-staff pending accounts are never missing from Admin Membership Requests
-      if (!isOwner && !ADMIN_ROLES.includes(user.role) && user.membershipStatus === 'pending') {
-        const existingReq = store.membershipRequests.find(
-          (r) => r.userId === user!.id || r.email === user!.email
-        );
-        if (!existingReq) {
-          store.membershipRequests.unshift({
-            id: generateId('mreq'),
-            userId: user.id,
-            name: user.name,
-            email: user.email,
-            phone: user.phone,
-            emailVerified: true,
-            status: 'pending',
-            requestedAt: user.createdAt || now,
-            source: 'google_signin',
-          });
-          createdMembershipRequest = true;
-        }
-      }
     }
 
     saveStore();
     await flushStore();
-
-    if (createdMembershipRequest) {
-      broadcastPublicUpdate('membership');
-    }
 
     const token = signToken({ uid: user.id, email: user.email, role: user.role });
     setSessionCookie(req, res, token);
     return res.json({
       token,
       user: toPublicUser(user, ADMIN_ROLES.includes(user.role)),
-      membershipRequestCreated: createdMembershipRequest,
+      membershipRequestCreated: false,
     });
   });
 
@@ -1776,6 +1760,453 @@ async function startServer() {
     res.setHeader('Content-Disposition', `attachment; filename="${book.slug}-vinoth-books.pdf"`);
     res.setHeader('Cache-Control', 'no-store');
     return res.send(pdfBuf);
+  });
+
+  // =========================================================================
+  // BOOK CREATOR MEMBERSHIP APPLICATION & CREATOR PUBLISHING ROUTES
+  // =========================================================================
+  app.post('/api/customer/creator-membership/apply', requireAuth, rateLimit(10, 60_000), async (req: AuthRequest, res: Response) => {
+    const schema = z.object({
+      penName: z.string().trim().max(100).optional().default(''),
+      applicationNote: z.string().trim().min(10).max(1000),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: 'Please share a brief note (at least 10 characters) about the books you plan to publish.',
+      });
+    }
+
+    const store = getStore();
+    const user = req.authUser!;
+
+    if (ADMIN_ROLES.includes(user.role) || user.creatorMembershipStatus === 'approved') {
+      return res.status(400).json({
+        error: 'Your account is already approved to create and publish books.',
+      });
+    }
+
+    const hasPendingRequest =
+      user.creatorMembershipStatus === 'pending' ||
+      store.membershipRequests.some(
+        (r) =>
+          (r.userId === user.id || r.email === user.email) &&
+          r.requestType === 'creator_membership' &&
+          r.status === 'pending'
+      );
+
+    if (hasPendingRequest) {
+      return res.status(409).json({
+        error: 'Your Book Creator Membership application is already pending administrator review.',
+      });
+    }
+
+    const now = new Date().toISOString();
+    const cleanPenName = parsed.data.penName ? sanitizeText(parsed.data.penName) : user.name;
+    const cleanNote = sanitizeText(parsed.data.applicationNote);
+    const prevStatus = user.creatorMembershipStatus || 'none';
+
+    user.creatorMembershipStatus = 'pending';
+    user.creatorPenName = cleanPenName;
+    user.creatorApplicationNote = cleanNote;
+    user.creatorRequestedAt = now;
+    user.lastActiveAt = now;
+
+    // Replace any previously rejected creator request for this user or create a fresh pending one
+    const existingReq = store.membershipRequests.find(
+      (r) => r.userId === user.id && r.requestType === 'creator_membership'
+    );
+    let requestRecord;
+    if (existingReq) {
+      existingReq.name = user.name;
+      existingReq.email = user.email;
+      existingReq.phone = user.phone;
+      existingReq.emailVerified = user.emailVerified;
+      existingReq.status = 'pending';
+      existingReq.penName = cleanPenName;
+      existingReq.applicationNote = cleanNote;
+      existingReq.requestedAt = now;
+      existingReq.reviewedAt = undefined;
+      existingReq.reviewedBy = undefined;
+      existingReq.source = 'creator_application';
+      requestRecord = existingReq;
+    } else {
+      requestRecord = {
+        id: generateId('mreq'),
+        userId: user.id,
+        name: user.name,
+        email: user.email,
+        phone: user.phone,
+        emailVerified: user.emailVerified,
+        status: 'pending' as MembershipStatus,
+        requestType: 'creator_membership' as const,
+        penName: cleanPenName,
+        applicationNote: cleanNote,
+        requestedAt: now,
+        source: 'creator_application' as const,
+      };
+      store.membershipRequests.unshift(requestRecord);
+    }
+
+    store.membershipEvents.unshift({
+      id: generateId('mev'),
+      userId: user.id,
+      actorId: user.id,
+      actorEmail: user.email,
+      fromStatus: prevStatus === 'none' ? 'none' : prevStatus,
+      toStatus: 'pending',
+      note: `Applied for Book Creator Membership (${cleanPenName}).`,
+      createdAt: now,
+    });
+
+    saveStore();
+    await flushStore();
+    broadcastPublicUpdate('membership');
+
+    return res.status(201).json({
+      user: toPublicUser(user, false),
+      request: requestRecord,
+      message: 'Book Creator Membership application submitted for administrator approval.',
+    });
+  });
+
+  app.get('/api/creator/books', requireAuth, requireApprovedCreator, (req: AuthRequest, res: Response) => {
+    const store = getStore();
+    const myBooks = store.books
+      .filter((b) => !b.archived && b.creatorUserId === req.authUser!.id)
+      .map((b) => enrichBook(b, store.categories));
+    return res.json({
+      books: myBooks,
+      categories: [...store.categories].sort((a, b) => a.sortOrder - b.sortOrder),
+    });
+  });
+
+  app.post('/api/creator/books', requireAuth, requireApprovedCreator, rateLimit(20, 60_000), async (req: AuthRequest, res: Response) => {
+    const schema = z.object({
+      title: z.string().trim().min(2).max(160),
+      subtitle: z.string().trim().max(220).optional().default(''),
+      author: z.string().trim().min(2).max(120).optional(),
+      categoryId: z.string().trim().min(1),
+      description: z.string().trim().min(10).max(500),
+      fullDescription: z.string().trim().max(4000).optional().default(''),
+      sampleExcerpt: z.string().trim().max(8000).optional().default(''),
+      price: z.number().min(0).max(100000),
+      pages: z.number().int().min(1).max(5000).optional().default(160),
+      language: z.string().trim().max(40).optional().default('English'),
+      fileFormat: z.enum(['PDF', 'EPUB']).optional().default('PDF'),
+      published: z.boolean().optional().default(true),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: 'Please enter a valid book title, category, description (10+ chars), and INR price.',
+      });
+    }
+
+    const store = getStore();
+    const category = store.categories.find((c) => c.id === parsed.data.categoryId) || store.categories[0];
+    if (!category) {
+      return res.status(400).json({ error: 'Selected category is invalid.' });
+    }
+
+    const now = new Date().toISOString();
+    const authorName = sanitizeText(
+      parsed.data.author || req.authUser!.creatorPenName || req.authUser!.name
+    );
+    const title = sanitizeText(parsed.data.title);
+    const baseSlug = title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/(^-|-$)/g, '') || 'edition';
+
+    const newBook: Book = {
+      id: generateId('bk'),
+      slug: `${baseSlug}-${crypto.randomBytes(2).toString('hex')}`,
+      title,
+      subtitle: parsed.data.subtitle ? sanitizeText(parsed.data.subtitle) : undefined,
+      author: authorName,
+      categoryId: category.id,
+      tags: ['Creator Edition'],
+      description: sanitizeText(parsed.data.description),
+      fullDescription: sanitizeText(parsed.data.fullDescription || parsed.data.description),
+      sampleExcerpt: sanitizeText(
+        parsed.data.sampleExcerpt || `${title}\n\nBy ${authorName}\n\n${parsed.data.description}`
+      ),
+      price: Math.round(parsed.data.price),
+      currency: 'INR',
+      publicationDate: now.slice(0, 10),
+      pages: parsed.data.pages,
+      language: sanitizeText(parsed.data.language),
+      coverUrl: '',
+      spineUrl: '',
+      coverStyle: 'editorial-navy',
+      spineColor: '#25313D',
+      spineTextColor: '#F5EFE6',
+      spineAccentColor: '#D4AE6A',
+      editionLabel: 'CREATOR DIGITAL EDITION',
+      fileFormat: parsed.data.fileFormat,
+      featured: false,
+      published: parsed.data.published,
+      available: true,
+      salesCount: 0,
+      creatorUserId: req.authUser!.id,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    store.books.unshift(newBook);
+    saveStore();
+    await flushStore();
+    broadcastPublicUpdate('catalog');
+
+    appendAuditLog({
+      actorId: req.authUser!.id,
+      actorEmail: req.authUser!.email,
+      actorRole: req.authUser!.role,
+      action: 'creator.book_published',
+      targetType: 'book',
+      targetId: newBook.id,
+      summary: `Approved Book Creator ${req.authUser!.email} created "${newBook.title}" (₹${newBook.price})`,
+    });
+
+    return res.status(201).json({
+      book: enrichBook(newBook, store.categories),
+      message: `"${newBook.title}" has been published to the catalog.`,
+    });
+  });
+
+  // =========================================================================
+  // READER HELP & SUPPORT COMMUNICATION ROUTES (Strictly Scoped to Owner/Admin)
+  // =========================================================================
+  app.get('/api/customer/support', requireAuth, (req: AuthRequest, res: Response) => {
+    const store = getStore();
+    const conversations = store.supportConversations
+      .filter((c) => c.userId === req.authUser!.id)
+      .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
+    return res.json({ conversations });
+  });
+
+  app.post('/api/customer/support', requireAuth, rateLimit(15, 60_000), async (req: AuthRequest, res: Response) => {
+    const schema = z.object({
+      subject: z.string().trim().min(3).max(160),
+      message: z.string().trim().min(5).max(4000),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: 'Please enter a subject (3+ characters) and describe your message (5+ characters).',
+      });
+    }
+
+    const store = getStore();
+    const user = req.authUser!;
+    const now = new Date().toISOString();
+
+    const conversation = {
+      id: generateId('sup'),
+      userId: user.id,
+      readerName: user.name,
+      readerEmail: user.email,
+      subject: sanitizeText(parsed.data.subject),
+      status: 'open' as const,
+      lastMessageBy: 'reader' as const,
+      messages: [
+        {
+          id: generateId('smsg'),
+          senderId: user.id,
+          senderName: user.name,
+          senderEmail: user.email,
+          senderRole: 'reader' as const,
+          body: sanitizeText(parsed.data.message),
+          createdAt: now,
+        },
+      ],
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    store.supportConversations.unshift(conversation);
+    saveStore();
+    await flushStore();
+    broadcastPublicUpdate('support');
+
+    return res.status(201).json({
+      conversation,
+      message: 'Your support message has been sent. Our team will reply soon.',
+    });
+  });
+
+  app.get('/api/customer/support/:id', requireAuth, (req: AuthRequest, res: Response) => {
+    const store = getStore();
+    const conv = store.supportConversations.find((c) => c.id === req.params.id);
+    if (!conv) {
+      return res.status(404).json({ error: 'Support conversation not found.' });
+    }
+    if (conv.userId !== req.authUser!.id) {
+      return res.status(403).json({ error: 'You do not have permission to access this conversation.' });
+    }
+    return res.json({ conversation: conv });
+  });
+
+  app.post('/api/customer/support/:id/messages', requireAuth, rateLimit(30, 60_000), async (req: AuthRequest, res: Response) => {
+    const schema = z.object({
+      message: z.string().trim().min(1).max(4000),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Please enter a follow-up message.' });
+    }
+
+    const store = getStore();
+    const conv = store.supportConversations.find((c) => c.id === req.params.id);
+    if (!conv) {
+      return res.status(404).json({ error: 'Support conversation not found.' });
+    }
+    if (conv.userId !== req.authUser!.id) {
+      return res.status(403).json({ error: 'You do not have permission to reply to this conversation.' });
+    }
+
+    const user = req.authUser!;
+    const now = new Date().toISOString();
+    conv.messages.push({
+      id: generateId('smsg'),
+      senderId: user.id,
+      senderName: user.name,
+      senderEmail: user.email,
+      senderRole: 'reader',
+      body: sanitizeText(parsed.data.message),
+      createdAt: now,
+    });
+    conv.lastMessageBy = 'reader';
+    if (conv.status === 'resolved') {
+      conv.status = 'open';
+    }
+    conv.updatedAt = now;
+
+    saveStore();
+    await flushStore();
+    broadcastPublicUpdate('support');
+
+    return res.status(201).json({
+      conversation: conv,
+      message: 'Follow-up message sent.',
+    });
+  });
+
+  // =========================================================================
+  // ADMIN READER SUPPORT ROUTES (Authorized Staff Only)
+  // =========================================================================
+  app.get('/api/admin/support', requireRoles('owner', 'admin', 'support'), (_req, res) => {
+    const store = getStore();
+    const conversations = [...store.supportConversations].sort(
+      (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+    );
+    const awaitingReplyCount = conversations.filter(
+      (c) => c.status !== 'resolved' && c.lastMessageBy === 'reader'
+    ).length;
+    return res.json({
+      conversations,
+      counts: {
+        total: conversations.length,
+        open: conversations.filter((c) => c.status === 'open').length,
+        inProgress: conversations.filter((c) => c.status === 'in_progress').length,
+        resolved: conversations.filter((c) => c.status === 'resolved').length,
+        awaitingReply: awaitingReplyCount,
+      },
+    });
+  });
+
+  app.post('/api/admin/support/:id/reply', requireRoles('owner', 'admin', 'support'), rateLimit(40, 60_000), async (req: AuthRequest, res: Response) => {
+    const schema = z.object({
+      message: z.string().trim().min(1).max(4000),
+      status: z.enum(['open', 'in_progress', 'resolved']).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Please type a reply message before sending.' });
+    }
+
+    const store = getStore();
+    const conv = store.supportConversations.find((c) => c.id === req.params.id);
+    if (!conv) {
+      return res.status(404).json({ error: 'Support conversation not found.' });
+    }
+
+    const admin = req.authUser!;
+    const now = new Date().toISOString();
+    conv.messages.push({
+      id: generateId('smsg'),
+      senderId: admin.id,
+      senderName: admin.name,
+      senderEmail: admin.email,
+      senderRole: 'admin',
+      body: sanitizeText(parsed.data.message),
+      createdAt: now,
+    });
+    conv.lastMessageBy = 'admin';
+    if (parsed.data.status) {
+      conv.status = parsed.data.status;
+    } else if (conv.status === 'open') {
+      conv.status = 'in_progress';
+    }
+    conv.updatedAt = now;
+
+    saveStore();
+    await flushStore();
+    broadcastPublicUpdate('support');
+
+    appendAuditLog({
+      actorId: admin.id,
+      actorEmail: admin.email,
+      actorRole: admin.role,
+      action: 'support.replied',
+      targetType: 'support_conversation',
+      targetId: conv.id,
+      summary: `Replied to support conversation "${conv.subject}" from ${conv.readerEmail}`,
+    });
+
+    return res.json({
+      conversation: conv,
+      message: 'Reply sent to reader.',
+    });
+  });
+
+  app.patch('/api/admin/support/:id/status', requireRoles('owner', 'admin', 'support'), async (req: AuthRequest, res: Response) => {
+    const schema = z.object({
+      status: z.enum(['open', 'in_progress', 'resolved']),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid support status.' });
+    }
+
+    const store = getStore();
+    const conv = store.supportConversations.find((c) => c.id === req.params.id);
+    if (!conv) {
+      return res.status(404).json({ error: 'Support conversation not found.' });
+    }
+
+    conv.status = parsed.data.status;
+    conv.updatedAt = new Date().toISOString();
+
+    saveStore();
+    await flushStore();
+    broadcastPublicUpdate('support');
+
+    appendAuditLog({
+      actorId: req.authUser!.id,
+      actorEmail: req.authUser!.email,
+      actorRole: req.authUser!.role,
+      action: 'support.status_updated',
+      targetType: 'support_conversation',
+      targetId: conv.id,
+      summary: `Updated support conversation "${conv.subject}" status to ${conv.status}`,
+    });
+
+    return res.json({
+      conversation: conv,
+      message: `Support status updated to ${conv.status.replace('_', ' ')}.`,
+    });
   });
 
   // =========================================================================
@@ -2564,6 +2995,7 @@ async function startServer() {
     const schema = z.object({
       decision: z.enum(['approve', 'reject', 'suspend', 'restore']),
       internalNote: z.string().trim().max(500).optional(),
+      scope: z.enum(['creator', 'account']).optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -2583,11 +3015,25 @@ async function startServer() {
           ? 'rejected'
           : 'suspended';
 
+    const hasCreatorRequest =
+      target.creatorMembershipStatus === 'pending' ||
+      target.creatorMembershipStatus === 'rejected' ||
+      store.membershipRequests.some(
+        (r) => r.userId === target.id && r.requestType === 'creator_membership'
+      );
+
+    const effectiveScope: 'creator' | 'account' =
+      parsed.data.scope ||
+      ((parsed.data.decision === 'approve' || parsed.data.decision === 'reject') && hasCreatorRequest
+        ? 'creator'
+        : 'account');
+
     recordMembershipTransition(
       target,
       { id: req.authUser!.id, email: req.authUser!.email, role: req.authUser!.role },
       nextStatus,
-      parsed.data.internalNote
+      parsed.data.internalNote,
+      effectiveScope
     );
     saveStore();
     await flushStore();
@@ -2595,7 +3041,10 @@ async function startServer() {
 
     return res.json({
       user: toPublicUser(target, true),
-      message: `Membership status updated to ${nextStatus}.`,
+      message:
+        effectiveScope === 'creator'
+          ? `Book Creator Membership ${nextStatus}.`
+          : `Membership status updated to ${nextStatus}.`,
     });
   });
 

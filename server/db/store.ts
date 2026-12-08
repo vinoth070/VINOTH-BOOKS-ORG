@@ -23,6 +23,7 @@ import type {
   Review,
   SiteSettings,
   StorageUsageReport,
+  SupportConversation,
   UserRole,
 } from '../../src/types/index.js';
 import {
@@ -95,6 +96,7 @@ export interface StoreSchema {
   media: MediaAsset[];
   uploadFailures: UploadFailureRecord[];
   auditLogs: AuditLogEntry[];
+  supportConversations: SupportConversation[];
   settings: SiteSettings;
   razorpayMeta: RazorpayMetaState;
   ownerClaimed: boolean;
@@ -160,6 +162,7 @@ function createInitialState(): StoreSchema {
     media: [],
     uploadFailures: [],
     auditLogs: [],
+    supportConversations: [],
     settings: {
       ...SEED_SETTINGS,
       razorpayConfigured: hasRazorpayKeys,
@@ -192,16 +195,18 @@ function hydrateParsedState(parsed: Partial<StoreSchema>): StoreSchema {
     return { ...b, currency: 'INR' as const };
   });
 
-  const migratedUsers = (parsed.users || []).map((u) => ({
-    ...u,
-    membershipStatus:
-      u.membershipStatus ||
-      (u.role === 'owner' || u.role === 'admin' || u.role === 'editor' || u.role === 'support'
-        ? 'approved'
-        : u.status === 'suspended'
-          ? 'suspended'
-          : 'approved'),
-  }));
+  const migratedUsers = (parsed.users || []).map((u) => {
+    const isStaff =
+      u.role === 'owner' || u.role === 'admin' || u.role === 'editor' || u.role === 'support';
+    return {
+      ...u,
+      membershipStatus:
+        u.membershipStatus ||
+        (isStaff ? 'approved' : u.status === 'suspended' ? 'suspended' : 'approved'),
+      creatorMembershipStatus:
+        u.creatorMembershipStatus || (isStaff ? 'approved' : 'none'),
+    };
+  });
 
   const hydrated: StoreSchema = {
     ...base,
@@ -219,6 +224,7 @@ function hydrateParsedState(parsed: Partial<StoreSchema>): StoreSchema {
     membershipEvents: parsed.membershipEvents || [],
     webhookEvents: parsed.webhookEvents || [],
     uploadFailures: parsed.uploadFailures || [],
+    supportConversations: parsed.supportConversations || [],
     razorpayMeta: {
       ...base.razorpayMeta,
       ...(parsed.razorpayMeta || {}),
@@ -399,6 +405,8 @@ export async function flushStore(): Promise<void> {
 }
 
 export function toPublicUser(user: StoredUser, includeInternalNotes = false): PublicUser {
+  const isStaff =
+    user.role === 'owner' || user.role === 'admin' || user.role === 'editor' || user.role === 'support';
   return {
     id: user.id,
     name: user.name,
@@ -406,6 +414,11 @@ export function toPublicUser(user: StoredUser, includeInternalNotes = false): Pu
     phone: user.phone,
     role: user.role,
     membershipStatus: user.membershipStatus,
+    creatorMembershipStatus: user.creatorMembershipStatus || (isStaff ? 'approved' : 'none'),
+    creatorPenName: user.creatorPenName,
+    creatorApplicationNote: user.creatorApplicationNote,
+    creatorRequestedAt: user.creatorRequestedAt,
+    creatorApprovedAt: user.creatorApprovedAt,
     membershipTier: user.membershipTier,
     emailVerified: user.emailVerified,
     authProvider: user.authProvider,
@@ -604,7 +617,9 @@ export function computeAnalytics(range: 'weekly' | 'monthly' | 'yearly'): Analyt
   );
 
   const memberUsers = store.users.filter((u) => u.role === 'customer');
-  const pendingMemberships = memberUsers.filter((u) => u.membershipStatus === 'pending').length;
+  const pendingMemberships = store.membershipRequests.filter(
+    (r) => r.status === 'pending' && r.requestType === 'creator_membership'
+  ).length;
   const approvedMemberships = memberUsers.filter((u) => u.membershipStatus === 'approved').length;
   const suspendedMemberships = memberUsers.filter(
     (u) => u.membershipStatus === 'suspended' || u.status === 'suspended'

@@ -6,9 +6,12 @@ import {
   CheckCircle2,
   Clock,
   Download,
+  Feather,
   Heart,
+  LifeBuoy,
   Lock,
   LogOut,
+  Plus,
   Printer,
   Receipt,
   Shield,
@@ -21,9 +24,10 @@ import {
 import { useApp } from '../app/providers/AppProvider';
 import { apiRequest } from '../services/api/client';
 import { BookCoverArtwork as BookCoverArt } from '../components/book/BookArtwork';
+import { ReaderSupportPanel } from '../components/account/ReaderSupportPanel';
 import { ThemeToggle } from '../components/ui/ThemeToggle';
 import { formatINR } from '../utils/currency';
-import type { Order } from '../types';
+import type { Book, Order } from '../types';
 
 export function AccountPage() {
   const {
@@ -44,7 +48,9 @@ export function AccountPage() {
     logout,
     navigate,
     refreshCustomerData,
+    refreshStorefront,
     refreshUser,
+    categories,
     notify,
   } = useApp();
 
@@ -56,12 +62,64 @@ export function AccountPage() {
   const [newPassword, setNewPassword] = useState('');
   const [pwBusy, setPwBusy] = useState(false);
 
+  // Book Creator Membership application state
+  const [creatorPenName, setCreatorPenName] = useState('');
+  const [creatorNote, setCreatorNote] = useState('');
+  const [creatorApplying, setCreatorApplying] = useState(false);
+
+  // Approved Book Creator publishing state
+  const [creatorBooks, setCreatorBooks] = useState<Book[]>([]);
+  const [creatorBooksLoading, setCreatorBooksLoading] = useState(false);
+  const [publishingBook, setPublishingBook] = useState(false);
+  const [newBookForm, setNewBookForm] = useState({
+    title: '',
+    subtitle: '',
+    author: '',
+    categoryId: '',
+    description: '',
+    sampleExcerpt: '',
+    price: 299,
+    pages: 180,
+    language: 'English',
+    fileFormat: 'PDF' as 'PDF' | 'EPUB',
+  });
+
   useEffect(() => {
     if (user) {
       void refreshUser();
       void refreshCustomerData();
     }
   }, [refreshUser, refreshCustomerData, user?.id]);
+
+  useEffect(() => {
+    if (categories.length > 0 && !newBookForm.categoryId) {
+      setNewBookForm((prev) => ({ ...prev, categoryId: categories[0].id }));
+    }
+  }, [categories, newBookForm.categoryId]);
+
+  const isApprovedCreator =
+    Boolean(user) &&
+    (['owner', 'admin', 'editor', 'support'].includes(user!.role) ||
+      user!.creatorMembershipStatus === 'approved');
+
+  const loadCreatorBooks = async () => {
+    if (!isApprovedCreator) return;
+    setCreatorBooksLoading(true);
+    try {
+      const res = await apiRequest<{ books: Book[] }>('/api/creator/books');
+      setCreatorBooks(res.books);
+    } catch {
+      // Non-blocking
+    } finally {
+      setCreatorBooksLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (accountTab === 'membership' && isApprovedCreator) {
+      void loadCreatorBooks();
+    }
+  }, [accountTab, isApprovedCreator]);
 
   if (!user) {
     return (
@@ -126,6 +184,94 @@ export function AccountPage() {
     }
   };
 
+  const handleApplyCreatorMembership = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (creatorNote.trim().length < 10) {
+      notify(
+        'Please share at least 10 characters about the books you plan to publish.',
+        'error'
+      );
+      return;
+    }
+    setCreatorApplying(true);
+    try {
+      const res = await apiRequest<{ message: string }>(
+        '/api/customer/creator-membership/apply',
+        {
+          method: 'POST',
+          body: {
+            penName: creatorPenName.trim() || user.name,
+            applicationNote: creatorNote.trim(),
+          },
+        }
+      );
+      setCreatorNote('');
+      notify(res.message, 'success');
+      await refreshUser();
+    } catch (err) {
+      notify(
+        err instanceof Error
+          ? err.message
+          : 'Could not submit Book Creator Membership application.',
+        'error'
+      );
+    } finally {
+      setCreatorApplying(false);
+    }
+  };
+
+  const handlePublishCreatorBook = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPublishingBook(true);
+    try {
+      const res = await apiRequest<{ book: Book; message: string }>(
+        '/api/creator/books',
+        {
+          method: 'POST',
+          body: {
+            title: newBookForm.title.trim(),
+            subtitle: newBookForm.subtitle.trim(),
+            author:
+              newBookForm.author.trim() || user.creatorPenName || user.name,
+            categoryId: newBookForm.categoryId || categories[0]?.id || '',
+            description: newBookForm.description.trim(),
+            sampleExcerpt: newBookForm.sampleExcerpt.trim(),
+            price: Number(newBookForm.price),
+            pages: Number(newBookForm.pages),
+            language: newBookForm.language.trim() || 'English',
+            fileFormat: newBookForm.fileFormat,
+            published: true,
+          },
+        }
+      );
+      setNewBookForm({
+        title: '',
+        subtitle: '',
+        author: '',
+        categoryId: categories[0]?.id || '',
+        description: '',
+        sampleExcerpt: '',
+        price: 299,
+        pages: 180,
+        language: 'English',
+        fileFormat: 'PDF',
+      });
+      notify(res.message, 'success');
+      await Promise.all([loadCreatorBooks(), refreshStorefront()]);
+    } catch (err) {
+      notify(
+        err instanceof Error ? err.message : 'Unable to publish book.',
+        'error'
+      );
+    } finally {
+      setPublishingBook(false);
+    }
+  };
+
+  const creatorStatus = isStaff
+    ? 'approved'
+    : user.creatorMembershipStatus || 'none';
+
   const totalSpent = orders
     .filter((o) => o.paymentStatus === 'paid' || o.paymentStatus === 'captured')
     .reduce((sum, o) => sum + o.totalAmount, 0);
@@ -134,7 +280,8 @@ export function AccountPage() {
     { id: 'overview', label: 'Overview', icon: Sparkles },
     { id: 'library', label: `My Library (${library.length})`, icon: BookOpen },
     { id: 'favorites', label: `Favorites (${favorites.length})`, icon: Bookmark },
-    { id: 'membership', label: 'Membership Status', icon: Shield },
+    { id: 'membership', label: 'Membership & Creator', icon: Shield },
+    { id: 'support', label: 'Help & Support', icon: LifeBuoy },
     { id: 'wishlist', label: `Wishlist (${wishlist.length})`, icon: Heart },
     { id: 'orders', label: `Orders & INR Receipts (${orders.length})`, icon: Receipt },
     { id: 'security', label: 'Security', icon: Lock },
@@ -266,95 +413,492 @@ export function AccountPage() {
                 </button>
               </div>
             )}
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+              <div className="flex items-center justify-between gap-4 border border-[var(--border)] bg-[var(--surface)] p-5">
+                <div>
+                  <p className="text-xs font-semibold tracking-wider text-[var(--accent)] uppercase">
+                    Book Creator Membership
+                  </p>
+                  <p className="mt-1 text-xs text-[var(--muted)]">
+                    {creatorStatus === 'approved'
+                      ? 'Approved — you can create and publish books on VINOTH BOOKS.'
+                      : creatorStatus === 'pending'
+                        ? 'Your Book Creator Membership application is awaiting admin review.'
+                        : 'Want to publish your own digital books? Apply for Book Creator Membership.'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAccountTab('membership')}
+                  className="shrink-0 border border-[var(--border-strong)] px-3.5 py-2 text-xs font-semibold tracking-wider text-[var(--text-strong)] uppercase hover:border-[var(--accent)]"
+                >
+                  {creatorStatus === 'approved'
+                    ? 'Creator Studio'
+                    : creatorStatus === 'pending'
+                      ? 'View Status'
+                      : 'Apply'}
+                </button>
+              </div>
+              <div className="flex items-center justify-between gap-4 border border-[var(--border)] bg-[var(--surface)] p-5">
+                <div>
+                  <p className="text-xs font-semibold tracking-wider text-[var(--accent)] uppercase">
+                    Help &amp; Support
+                  </p>
+                  <p className="mt-1 text-xs text-[var(--muted)]">
+                    Send a message to the VINOTH BOOKS support team and read replies here.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAccountTab('support')}
+                  className="shrink-0 bg-[var(--accent)] px-3.5 py-2 text-xs font-semibold tracking-wider text-[#FFFCF6] uppercase hover:bg-[var(--accent-hover)]"
+                >
+                  Open Support
+                </button>
+              </div>
+            </div>
           </div>
         )}
 
-        {/* MEMBERSHIP STATUS */}
+        {/* MEMBERSHIP & BOOK CREATOR */}
         {accountTab === 'membership' && (
-          <div className="mx-auto max-w-2xl border border-[var(--border-strong)] bg-[var(--surface)] p-7 sm:p-9">
-            <div className="flex items-center gap-3">
-              {user.membershipStatus === 'approved' ? (
-                <CheckCircle2 size={28} className="text-emerald-600 dark:text-emerald-400" />
-              ) : user.membershipStatus === 'pending' ? (
-                <Clock size={28} className="text-amber-600 dark:text-amber-400" />
-              ) : user.membershipStatus === 'rejected' ? (
-                <XCircle size={28} className="text-[var(--accent)]" />
-              ) : (
-                <AlertCircle size={28} className="text-[var(--accent)]" />
+          <div className="mx-auto max-w-3xl space-y-8">
+            {/* Standard Reader Standing */}
+            <div className="border border-[var(--border-strong)] bg-[var(--surface)] p-7 sm:p-9">
+              <div className="flex items-center gap-3">
+                {user.membershipStatus === 'approved' ? (
+                  <CheckCircle2 size={28} className="text-emerald-600 dark:text-emerald-400" />
+                ) : user.membershipStatus === 'pending' ? (
+                  <Clock size={28} className="text-amber-600 dark:text-amber-400" />
+                ) : user.membershipStatus === 'rejected' ? (
+                  <XCircle size={28} className="text-[var(--accent)]" />
+                ) : (
+                  <AlertCircle size={28} className="text-[var(--accent)]" />
+                )}
+                <div>
+                  <p className="text-xs font-semibold tracking-[0.16em] text-[var(--muted)] uppercase">
+                    Reader Account Standing
+                  </p>
+                  <h2 className="font-editorial text-3xl font-semibold capitalize text-[var(--text-strong)]">
+                    {user.membershipStatus === 'approved' && 'Active Reader Account'}
+                    {user.membershipStatus === 'pending' && 'Pending Administrator Approval'}
+                    {user.membershipStatus === 'rejected' && 'Account Access Declined'}
+                    {user.membershipStatus === 'suspended' && 'Reader Access Restricted'}
+                  </h2>
+                </div>
+              </div>
+
+              <p className="mt-4 text-sm leading-relaxed text-[var(--muted)]">
+                {user.membershipStatus === 'approved' &&
+                  'Your normal reader account is active without requiring admin approval. You can explore the 3D bookshelf, purchase editions in Indian Rupees (INR), bookmark Favorites, and read or download owned books anytime.'}
+                {user.membershipStatus === 'pending' &&
+                  'Your registration request is awaiting review by the VINOTH BOOKS editorial administrator.'}
+                {user.membershipStatus === 'rejected' &&
+                  'Your account application was not approved at this time. Please reach out via Help & Support.'}
+                {user.membershipStatus === 'suspended' &&
+                  'Your reader account access is currently restricted. Reach out via Help & Support for assistance.'}
+              </p>
+
+              <div className="mt-6 grid grid-cols-1 gap-4 border-t border-[var(--border)] pt-5 text-xs sm:grid-cols-2">
+                <div>
+                  <span className="text-[var(--muted)]">Account Email</span>
+                  <p className="font-mono-tabular mt-0.5 font-medium text-[var(--text-strong)]">
+                    {user.email}
+                  </p>
+                </div>
+                <div>
+                  <span className="text-[var(--muted)]">Membership Tier</span>
+                  <p className="mt-0.5 font-medium text-[var(--text-strong)]">
+                    {user.membershipTier || 'Standard Reader'}
+                  </p>
+                </div>
+                <div>
+                  <span className="text-[var(--muted)]">Registered On</span>
+                  <p className="font-mono-tabular mt-0.5 text-[var(--text-strong)]">
+                    {new Date(user.createdAt).toLocaleDateString('en-IN', {
+                      day: 'numeric',
+                      month: 'short',
+                      year: 'numeric',
+                    })}
+                  </p>
+                </div>
+                <div>
+                  <span className="text-[var(--muted)]">Book Creator Status</span>
+                  <p className="mt-0.5 font-semibold capitalize text-[var(--accent)]">
+                    {creatorStatus === 'none' ? 'Not Applied' : creatorStatus}
+                  </p>
+                </div>
+              </div>
+
+              <div className="mt-6 flex flex-wrap gap-3">
+                <button
+                  type="button"
+                  onClick={() => void refreshUser()}
+                  className="border border-[var(--border-strong)] px-5 py-2.5 text-xs font-semibold tracking-wider text-[var(--text-strong)] uppercase hover:border-[var(--accent)]"
+                >
+                  Refresh Status
+                </button>
+                <button
+                  type="button"
+                  onClick={() => navigate('explore')}
+                  className="bg-[var(--accent)] px-5 py-2.5 text-xs font-semibold tracking-wider text-[#FFFCF6] uppercase"
+                >
+                  Explore Bookshelf
+                </button>
+              </div>
+            </div>
+
+            {/* Book Creator Membership Section */}
+            <div className="border border-[var(--border-strong)] bg-[var(--surface)] p-7 sm:p-9">
+              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--border)] pb-4">
+                <div className="flex items-start gap-3">
+                  <Feather size={22} className="mt-1 shrink-0 text-[var(--accent)]" />
+                  <div>
+                    <p className="font-mono-tabular text-[11px] font-semibold tracking-[0.16em] text-[var(--accent)] uppercase">
+                      Optional Author &amp; Publishing Program
+                    </p>
+                    <h2 className="font-editorial mt-0.5 text-2xl font-semibold text-[var(--text-strong)]">
+                      Book Creator Membership
+                    </h2>
+                    <p className="mt-1 text-xs leading-relaxed text-[var(--muted)]">
+                      Admin approval is only required when you apply to become a Book Creator to
+                      create and publish your own digital books on VINOTH BOOKS.
+                    </p>
+                  </div>
+                </div>
+                <span
+                  className={`border px-2.5 py-1 text-[11px] font-semibold uppercase ${
+                    creatorStatus === 'approved'
+                      ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                      : creatorStatus === 'pending'
+                        ? 'border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+                        : creatorStatus === 'rejected'
+                          ? 'border-[var(--accent)]/40 bg-[var(--accent-soft)] text-[var(--accent)]'
+                          : 'border-[var(--border-strong)] text-[var(--muted)]'
+                  }`}
+                >
+                  {creatorStatus === 'none'
+                    ? 'Standard Reader'
+                    : creatorStatus === 'pending'
+                      ? 'Pending Approval'
+                      : creatorStatus === 'approved'
+                        ? 'Approved Creator'
+                        : 'Not Approved'}
+                </span>
+              </div>
+
+              {/* Pending Creator Request */}
+              {creatorStatus === 'pending' && (
+                <div className="mt-5 space-y-4">
+                  <div className="flex items-start gap-3 border border-amber-500/35 bg-amber-500/10 p-4 text-xs">
+                    <Clock size={18} className="mt-0.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                    <div>
+                      <p className="font-semibold text-[var(--text-strong)]">
+                        Your Book Creator Membership request is pending administrator approval.
+                      </p>
+                      <p className="mt-1 text-[var(--muted)]">
+                        Your normal reader access remains completely active while our editorial team
+                        reviews your application.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 border border-[var(--border)] bg-[var(--bg)] p-4 text-xs sm:grid-cols-2">
+                    <div>
+                      <span className="text-[var(--muted)]">Pen / Author Name</span>
+                      <p className="mt-0.5 font-semibold text-[var(--text-strong)]">
+                        {user.creatorPenName || user.name}
+                      </p>
+                    </div>
+                    <div>
+                      <span className="text-[var(--muted)]">Submitted On</span>
+                      <p className="font-mono-tabular mt-0.5 text-[var(--text-strong)]">
+                        {user.creatorRequestedAt
+                          ? new Date(user.creatorRequestedAt).toLocaleString('en-IN')
+                          : 'Recently'}
+                      </p>
+                    </div>
+                    {user.creatorApplicationNote && (
+                      <div className="sm:col-span-2">
+                        <span className="text-[var(--muted)]">Publishing Proposal</span>
+                        <p className="mt-0.5 whitespace-pre-wrap text-[var(--text)]">
+                          {user.creatorApplicationNote}
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                </div>
               )}
-              <div>
-                <p className="text-xs font-semibold tracking-[0.16em] text-[var(--muted)] uppercase">
-                  Membership Standing
-                </p>
-                <h2 className="font-editorial text-3xl font-semibold capitalize text-[var(--text-strong)]">
-                  {user.membershipStatus === 'approved' && 'Approved Reader Member'}
-                  {user.membershipStatus === 'pending' && 'Pending Administrator Approval'}
-                  {user.membershipStatus === 'rejected' && 'Membership Application Declined'}
-                  {user.membershipStatus === 'suspended' && 'Membership Access Restricted'}
-                </h2>
-              </div>
-            </div>
 
-            <p className="mt-4 text-sm leading-relaxed text-[var(--muted)]">
-              {user.membershipStatus === 'approved' &&
-                'Your membership is active and approved. You can purchase any edition in Indian Rupees (INR) via Razorpay, write verified reviews, and download owned PDF/EPUB files anytime from My Library.'}
-              {user.membershipStatus === 'pending' &&
-                'Your registration request has been queued for review by the VINOTH BOOKS editorial administrator. You may freely explore the 3D bookshelf and read sample excerpts while awaiting approval.'}
-              {user.membershipStatus === 'rejected' &&
-                'Your membership application was not approved at this time. If you believe this was in error, please contact our editorial desk.'}
-              {user.membershipStatus === 'suspended' &&
-                'Your reader account access is currently restricted. Reach out to editorial support for assistance.'}
-            </p>
+              {/* Apply / Re-apply Form */}
+              {(creatorStatus === 'none' || creatorStatus === 'rejected') && (
+                <div className="mt-5 space-y-4">
+                  {creatorStatus === 'rejected' && (
+                    <div className="flex items-start gap-3 border border-[var(--accent)]/40 bg-[var(--accent-soft)] p-4 text-xs">
+                      <XCircle size={18} className="mt-0.5 shrink-0 text-[var(--accent)]" />
+                      <div>
+                        <p className="font-semibold text-[var(--text-strong)]">
+                          Previous Book Creator Membership request was not approved.
+                        </p>
+                        <p className="mt-1 text-[var(--muted)]">
+                          Your normal reader permissions remain completely unchanged. You may update
+                          your publishing details and submit a new Book Creator request below.
+                        </p>
+                      </div>
+                    </div>
+                  )}
 
-            <div className="mt-6 grid grid-cols-1 gap-4 border-t border-[var(--border)] pt-5 text-xs sm:grid-cols-2">
-              <div>
-                <span className="text-[var(--muted)]">Account Email</span>
-                <p className="font-mono-tabular mt-0.5 font-medium text-[var(--text-strong)]">
-                  {user.email}
-                </p>
-              </div>
-              <div>
-                <span className="text-[var(--muted)]">Membership Tier</span>
-                <p className="mt-0.5 font-medium text-[var(--text-strong)]">
-                  {user.membershipTier || 'Standard Reader'}
-                </p>
-              </div>
-              <div>
-                <span className="text-[var(--muted)]">Registered On</span>
-                <p className="font-mono-tabular mt-0.5 text-[var(--text-strong)]">
-                  {new Date(user.createdAt).toLocaleDateString('en-IN', {
-                    day: 'numeric',
-                    month: 'short',
-                    year: 'numeric',
-                  })}
-                </p>
-              </div>
-              <div>
-                <span className="text-[var(--muted)]">Email Verification</span>
-                <p className="mt-0.5 text-[var(--text-strong)]">
-                  {user.emailVerified ? 'Verified' : 'Pending Verification'}
-                </p>
-              </div>
-            </div>
+                  <form onSubmit={handleApplyCreatorMembership} className="space-y-4">
+                    <div>
+                      <label className="mb-1.5 block text-xs font-semibold tracking-wider text-[var(--text-strong)] uppercase">
+                        Author / Pen Name
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={100}
+                        value={creatorPenName}
+                        onChange={(e) => setCreatorPenName(e.target.value)}
+                        placeholder={user.name}
+                        className="w-full border border-[var(--border-strong)] bg-[var(--bg)] px-3.5 py-2.5 text-sm text-[var(--text-strong)] focus:border-[var(--accent)] focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1.5 block text-xs font-semibold tracking-wider text-[var(--text-strong)] uppercase">
+                        About the Books You Plan to Publish *
+                      </label>
+                      <textarea
+                        required
+                        minLength={10}
+                        maxLength={1000}
+                        rows={3}
+                        value={creatorNote}
+                        onChange={(e) => setCreatorNote(e.target.value)}
+                        placeholder="Share your genres, writing background, or the first digital edition you intend to publish on VINOTH BOOKS..."
+                        className="w-full border border-[var(--border-strong)] bg-[var(--bg)] px-3.5 py-2.5 text-sm text-[var(--text-strong)] focus:border-[var(--accent)] focus:outline-none"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={creatorApplying}
+                      className="inline-flex items-center gap-2 bg-[var(--accent)] px-6 py-2.5 text-xs font-semibold tracking-wider text-[#FFFCF6] uppercase hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                    >
+                      <Feather size={13} />
+                      {creatorApplying
+                        ? 'Submitting Application...'
+                        : 'Apply for Book Creator Membership'}
+                    </button>
+                  </form>
+                </div>
+              )}
 
-            <div className="mt-6 flex flex-wrap gap-3">
-              <button
-                type="button"
-                onClick={() => void refreshUser()}
-                className="border border-[var(--border-strong)] px-5 py-2.5 text-xs font-semibold tracking-wider text-[var(--text-strong)] uppercase hover:border-[var(--accent)]"
-              >
-                Refresh Status
-              </button>
-              <button
-                type="button"
-                onClick={() => navigate('explore')}
-                className="bg-[var(--accent)] px-5 py-2.5 text-xs font-semibold tracking-wider text-[#FFFCF6] uppercase"
-              >
-                Explore Bookshelf
-              </button>
+              {/* Approved Book Creator Studio */}
+              {creatorStatus === 'approved' && (
+                <div className="mt-6 space-y-6">
+                  <div className="flex items-start gap-3 border border-emerald-500/35 bg-emerald-500/10 p-4 text-xs">
+                    <CheckCircle2
+                      size={18}
+                      className="mt-0.5 shrink-0 text-emerald-600 dark:text-emerald-400"
+                    />
+                    <div>
+                      <p className="font-semibold text-[var(--text-strong)]">
+                        Book Creator permissions active
+                      </p>
+                      <p className="mt-0.5 text-[var(--muted)]">
+                        You can create and publish new INR digital editions directly to the VINOTH
+                        BOOKS catalog below.
+                      </p>
+                    </div>
+                  </div>
+
+                  <form
+                    onSubmit={handlePublishCreatorBook}
+                    className="space-y-4 border border-[var(--border)] bg-[var(--bg)] p-5"
+                  >
+                    <h3 className="font-editorial text-xl font-semibold text-[var(--text-strong)]">
+                      Create &amp; Publish a New Book
+                    </h3>
+                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                      <div>
+                        <label className="mb-1 block text-[11px] font-semibold uppercase">
+                          Book Title *
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          minLength={2}
+                          maxLength={160}
+                          value={newBookForm.title}
+                          onChange={(e) =>
+                            setNewBookForm({ ...newBookForm, title: e.target.value })
+                          }
+                          placeholder="e.g., Echoes of Madras"
+                          className="w-full border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-2 text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] font-semibold uppercase">
+                          Author Name
+                        </label>
+                        <input
+                          type="text"
+                          value={newBookForm.author}
+                          onChange={(e) =>
+                            setNewBookForm({ ...newBookForm, author: e.target.value })
+                          }
+                          placeholder={user.creatorPenName || user.name}
+                          className="w-full border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-2 text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] font-semibold uppercase">
+                          Category *
+                        </label>
+                        <select
+                          required
+                          value={newBookForm.categoryId}
+                          onChange={(e) =>
+                            setNewBookForm({ ...newBookForm, categoryId: e.target.value })
+                          }
+                          className="w-full border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-2 text-sm"
+                        >
+                          {categories.map((cat) => (
+                            <option key={cat.id} value={cat.id}>
+                              {cat.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <label className="mb-1 block text-[11px] font-semibold uppercase">
+                            Price (INR ₹) *
+                          </label>
+                          <input
+                            type="number"
+                            required
+                            min={0}
+                            max={100000}
+                            value={newBookForm.price}
+                            onChange={(e) =>
+                              setNewBookForm({
+                                ...newBookForm,
+                                price: Number(e.target.value),
+                              })
+                            }
+                            className="font-mono-tabular w-full border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-2 text-sm"
+                          />
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-[11px] font-semibold uppercase">
+                            Format
+                          </label>
+                          <select
+                            value={newBookForm.fileFormat}
+                            onChange={(e) =>
+                              setNewBookForm({
+                                ...newBookForm,
+                                fileFormat: e.target.value as 'PDF' | 'EPUB',
+                              })
+                            }
+                            className="w-full border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-2 text-sm"
+                          >
+                            <option value="PDF">PDF</option>
+                            <option value="EPUB">EPUB</option>
+                          </select>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-[11px] font-semibold uppercase">
+                        Book Description (10+ characters) *
+                      </label>
+                      <textarea
+                        required
+                        minLength={10}
+                        maxLength={500}
+                        rows={3}
+                        value={newBookForm.description}
+                        onChange={(e) =>
+                          setNewBookForm({ ...newBookForm, description: e.target.value })
+                        }
+                        placeholder="A compelling synopsis for readers browsing the 3D bookshelf..."
+                        className="w-full border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-2 text-sm"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-[11px] font-semibold uppercase">
+                        Sample Excerpt (Optional)
+                      </label>
+                      <textarea
+                        rows={3}
+                        maxLength={8000}
+                        value={newBookForm.sampleExcerpt}
+                        onChange={(e) =>
+                          setNewBookForm({ ...newBookForm, sampleExcerpt: e.target.value })
+                        }
+                        placeholder="Opening chapter preview..."
+                        className="w-full border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-2 text-sm"
+                      />
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={publishingBook}
+                      className="inline-flex items-center gap-2 bg-[var(--accent)] px-6 py-2.5 text-xs font-semibold tracking-wider text-[#FFFCF6] uppercase hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                    >
+                      <Plus size={14} />
+                      {publishingBook ? 'Publishing...' : 'Publish Book to Storefront'}
+                    </button>
+                  </form>
+
+                  {/* Creator's Published Books */}
+                  <div>
+                    <h3 className="font-editorial text-lg font-semibold text-[var(--text-strong)]">
+                      Your Published Books ({creatorBooks.length})
+                    </h3>
+                    {creatorBooksLoading ? (
+                      <p className="mt-2 text-xs text-[var(--muted)]">Loading your books...</p>
+                    ) : creatorBooks.length === 0 ? (
+                      <p className="mt-2 text-xs text-[var(--muted)]">
+                        Books you publish using the form above will appear here and in the live
+                        VINOTH BOOKS catalog.
+                      </p>
+                    ) : (
+                      <div className="mt-3 space-y-2.5">
+                        {creatorBooks.map((bk) => (
+                          <div
+                            key={bk.id}
+                            className="flex flex-wrap items-center justify-between gap-3 border border-[var(--border)] bg-[var(--bg)] px-4 py-3 text-xs"
+                          >
+                            <div>
+                              <p className="font-editorial text-base font-semibold text-[var(--text-strong)]">
+                                {bk.title}
+                              </p>
+                              <p className="text-[var(--muted)]">
+                                By {bk.author} · {bk.fileFormat} · {formatINR(bk.price)}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => openBookDetail(bk)}
+                              className="border border-[var(--border-strong)] px-3 py-1.5 text-[11px] font-semibold uppercase hover:border-[var(--accent)]"
+                            >
+                              View Edition
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         )}
+
+        {/* HELP & SUPPORT */}
+        {accountTab === 'support' && <ReaderSupportPanel />}
 
         {/* MY LIBRARY */}
         {accountTab === 'library' && (

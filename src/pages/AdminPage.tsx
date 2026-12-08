@@ -16,6 +16,7 @@ import {
   LogOut,
   Megaphone,
   Menu,
+  MessageSquare,
   Paintbrush,
   Plus,
   Receipt,
@@ -34,6 +35,7 @@ import { AdminOverviewSection } from './admin/AdminOverviewSection';
 import { AdminBooksSection } from './admin/AdminBooksSection';
 import { AdminCommerceSection } from './admin/AdminCommerceSection';
 import { AdminContentSystemSection } from './admin/AdminContentSystemSection';
+import { AdminSupportSection } from './admin/AdminSupportSection';
 import type { AnalyticsOverview } from '../types';
 
 interface NavGroup {
@@ -52,6 +54,7 @@ export function AdminPage() {
     user,
     authLoading,
     membershipUpdateTick,
+    supportUpdateTick,
     adminSection,
     setAdminSection,
     navigate,
@@ -61,6 +64,7 @@ export function AdminPage() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [pendingMembershipCount, setPendingMembershipCount] = useState(0);
+  const [awaitingSupportCount, setAwaitingSupportCount] = useState(0);
   const [quickBookCreateSignal, setQuickBookCreateSignal] = useState(0);
 
   const isStaff = user && ['owner', 'admin', 'editor', 'support'].includes(user.role);
@@ -73,11 +77,19 @@ export function AdminPage() {
     } catch {
       // Non-blocking
     }
-  }, [isStaff]);
+    if (user && ['owner', 'admin', 'support'].includes(user.role)) {
+      try {
+        const sup = await apiRequest<{ counts: { awaitingReply: number } }>('/api/admin/support');
+        setAwaitingSupportCount(sup.counts?.awaitingReply || 0);
+      } catch {
+        // Non-blocking
+      }
+    }
+  }, [isStaff, user]);
 
   useEffect(() => {
     void loadPendingBadge();
-  }, [loadPendingBadge, adminSection, membershipUpdateTick]);
+  }, [loadPendingBadge, adminSection, membershipUpdateTick, supportUpdateTick]);
 
   if (authLoading) {
     return (
@@ -143,10 +155,17 @@ export function AdminPage() {
       items: [
         {
           id: 'membership',
-          label: 'Membership Requests',
+          label: 'Creator Requests',
           icon: UserCheck,
           roles: ['owner', 'admin', 'support'],
           badge: pendingMembershipCount,
+        },
+        {
+          id: 'support',
+          label: 'Reader Support',
+          icon: MessageSquare,
+          roles: ['owner', 'admin', 'support'],
+          badge: awaitingSupportCount,
         },
         {
           id: 'customers',
@@ -432,6 +451,10 @@ export function AdminPage() {
               mode={adminSection}
               createTrigger={quickBookCreateSignal}
             />
+          )}
+
+          {adminSection === 'support' && (
+            <AdminSupportSection onSupportChanged={loadPendingBadge} />
           )}
 
           {(adminSection === 'customers' ||

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
@@ -33,7 +34,13 @@ import {
   SEED_HOMEPAGE,
   SEED_SETTINGS,
 } from '../data/seedCatalog.js';
-import { generateId, maskRazorpayKeyId } from '../utils/crypto.js';
+import { generateId, maskRazorpayKeyId, setFallbackSessionSecret } from '../utils/crypto.js';
+import {
+  detectConfiguredRemoteBackend,
+  readRemoteSnapshot,
+  writeRemoteSnapshot,
+  type PersistenceStatus,
+} from './remotePersistence.js';
 
 export interface StoredUser extends PublicUser {
   passwordHash?: string;
@@ -92,13 +99,17 @@ export interface StoreSchema {
   razorpayMeta: RazorpayMetaState;
   ownerClaimed: boolean;
   ownerEmail: string;
+  sessionSecret?: string;
 }
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const CUSTOM_DATA_DIR = process.env.DATA_DIR?.trim() || '';
+const DATA_DIR = CUSTOM_DATA_DIR ? path.resolve(CUSTOM_DATA_DIR) : path.resolve(process.cwd(), 'data');
 const DB_PATH = path.join(DATA_DIR, 'vinoth-books-db.json');
 
-export const UPLOADS_PUBLIC_DIR = path.resolve(process.cwd(), 'uploads', 'public');
-export const UPLOADS_PROTECTED_DIR = path.resolve(process.cwd(), 'uploads', 'protected');
+const CUSTOM_UPLOADS_DIR = process.env.UPLOADS_DIR?.trim() || (CUSTOM_DATA_DIR ? path.join(DATA_DIR, 'uploads') : '');
+const UPLOADS_ROOT = CUSTOM_UPLOADS_DIR ? path.resolve(CUSTOM_UPLOADS_DIR) : path.resolve(process.cwd(), 'uploads');
+export const UPLOADS_PUBLIC_DIR = path.join(UPLOADS_ROOT, 'public');
+export const UPLOADS_PROTECTED_DIR = path.join(UPLOADS_ROOT, 'protected');
 
 export const PUBLIC_SUBDIRS = [
   'book-covers',
@@ -160,10 +171,190 @@ function createInitialState(): StoreSchema {
     },
     ownerClaimed: false,
     ownerEmail,
+    sessionSecret: crypto.randomBytes(32).toString('hex'),
   };
 }
 
+function hydrateParsedState(parsed: Partial<StoreSchema>): StoreSchema {
+  const base = createInitialState();
+  const hasRazorpayKeys = Boolean(process.env.RAZORPAY_KEY_ID?.trim() && process.env.RAZORPAY_KEY_SECRET?.trim());
+
+  const migratedBooks = (parsed.books || base.books).map((b) => {
+    if ((b.currency as string) !== 'INR') {
+      const seedMatch = SEED_BOOKS.find((s) => s.id === b.id);
+      return {
+        ...b,
+        currency: 'INR' as const,
+        price: seedMatch ? seedMatch.price : Math.max(99, Math.round(b.price * 20)),
+        discountPrice: seedMatch?.discountPrice,
+      };
+    }
+    return { ...b, currency: 'INR' as const };
+  });
+
+  const migratedUsers = (parsed.users || []).map((u) => ({
+    ...u,
+    membershipStatus:
+      u.membershipStatus ||
+      (u.role === 'owner' || u.role === 'admin' || u.role === 'editor' || u.role === 'support'
+        ? 'approved'
+        : u.status === 'suspended'
+          ? 'suspended'
+          : 'approved'),
+  }));
+
+  const hydrated: StoreSchema = {
+    ...base,
+    ...parsed,
+    books: migratedBooks,
+    users: migratedUsers,
+    homepage: {
+      ...base.homepage,
+      ...(parsed.homepage || {}),
+    },
+    homepageHistory: parsed.homepageHistory || [],
+    favorites: parsed.favorites || [],
+    readingProgress: parsed.readingProgress || [],
+    membershipRequests: parsed.membershipRequests || [],
+    membershipEvents: parsed.membershipEvents || [],
+    webhookEvents: parsed.webhookEvents || [],
+    uploadFailures: parsed.uploadFailures || [],
+    razorpayMeta: {
+      ...base.razorpayMeta,
+      ...(parsed.razorpayMeta || {}),
+    },
+    settings: {
+      ...base.settings,
+      ...(parsed.settings || {}),
+      defaultCurrency: 'INR',
+      razorpayConfigured: hasRazorpayKeys,
+      membership: {
+        ...base.settings.membership,
+        ...(parsed.settings?.membership || {}),
+      },
+    },
+    sessionSecret: parsed.sessionSecret || base.sessionSecret,
+  };
+
+  if (hydrated.sessionSecret) {
+    setFallbackSessionSecret(hydrated.sessionSecret);
+  }
+  return hydrated;
+}
+
 let cachedState: StoreSchema | null = null;
+let remoteHydrated = false;
+let remoteWriteDisabled = false;
+let lastRemoteSyncAt: string | undefined;
+let lastRemoteError: string | undefined;
+let remoteWriteQueue: Promise<void> = Promise.resolve();
+
+function writeLocalDiskSnapshot(state: StoreSchema): void {
+  ensureDirs();
+  const serialized = JSON.stringify(state, null, 2);
+  const tmpPath = `${DB_PATH}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, serialized, 'utf8');
+  fs.renameSync(tmpPath, DB_PATH);
+}
+
+function enqueueRemoteSync(serialized: string): void {
+  const remoteBackend = detectConfiguredRemoteBackend();
+  if (!remoteBackend || remoteWriteDisabled) return;
+
+  remoteWriteQueue = remoteWriteQueue
+    .then(async () => {
+      await writeRemoteSnapshot(serialized);
+      lastRemoteSyncAt = new Date().toISOString();
+      lastRemoteError = undefined;
+    })
+    .catch((err) => {
+      lastRemoteError = err instanceof Error ? err.message : String(err);
+      console.error(`[VINOTH BOOKS] Remote ${remoteBackend} persistence error:`, lastRemoteError);
+    });
+}
+
+export async function initStorePersistence(): Promise<void> {
+  ensureDirs();
+  const remoteBackend = detectConfiguredRemoteBackend();
+
+  if (remoteBackend) {
+    try {
+      const snap = await readRemoteSnapshot();
+      if (snap.found && snap.json) {
+        const parsed = JSON.parse(snap.json) as Partial<StoreSchema>;
+        cachedState = hydrateParsedState(parsed);
+        remoteHydrated = true;
+        lastRemoteSyncAt = new Date().toISOString();
+        lastRemoteError = undefined;
+        writeLocalDiskSnapshot(cachedState);
+        console.log(`[VINOTH BOOKS] Loaded persisted store from ${remoteBackend}.`);
+        return;
+      }
+
+      // Remote store is truly empty (first run): migrate existing local disk data or initialize defaults once
+      const initial = getStore();
+      const serialized = JSON.stringify(initial);
+      await writeRemoteSnapshot(serialized);
+      remoteHydrated = true;
+      lastRemoteSyncAt = new Date().toISOString();
+      lastRemoteError = undefined;
+      console.log(`[VINOTH BOOKS] Initialized ${remoteBackend} store snapshot.`);
+      return;
+    } catch (err) {
+      lastRemoteError = err instanceof Error ? err.message : String(err);
+      // CRITICAL: Never overwrite potentially existing remote data with seed defaults on a transient read failure!
+      remoteWriteDisabled = true;
+      console.error(
+        `[VINOTH BOOKS] Failed to read ${remoteBackend} on startup. Remote overwrites paused to protect existing data:`,
+        lastRemoteError
+      );
+    }
+  }
+
+  getStore();
+
+  if (process.env.RENDER === 'true' && !CUSTOM_DATA_DIR && !remoteBackend) {
+    console.warn(
+      '[VINOTH BOOKS] Running on Render without DATA_DIR persistent disk or remote database (FIREBASE_SERVICE_ACCOUNT_JSON / SUPABASE_SERVICE_ROLE_KEY). Container restarts will reset local JSON storage.'
+    );
+  }
+}
+
+export function getPersistenceStatus(): PersistenceStatus {
+  const remoteBackend = detectConfiguredRemoteBackend();
+  const renderDetected = process.env.RENDER === 'true';
+  if (remoteBackend) {
+    return {
+      backend: remoteBackend,
+      durable: !remoteWriteDisabled,
+      dataDir: DATA_DIR,
+      renderDetected,
+      hydratedFromRemote: remoteHydrated,
+      lastSyncedAt: lastRemoteSyncAt,
+      lastError: lastRemoteError,
+    };
+  }
+  if (CUSTOM_DATA_DIR) {
+    return {
+      backend: 'persistent-disk',
+      durable: true,
+      dataDir: DATA_DIR,
+      renderDetected,
+      hydratedFromRemote: false,
+      lastSyncedAt: lastRemoteSyncAt,
+      lastError: lastRemoteError,
+    };
+  }
+  return {
+    backend: 'local-file',
+    durable: !renderDetected,
+    dataDir: DATA_DIR,
+    renderDetected,
+    hydratedFromRemote: false,
+    lastSyncedAt: lastRemoteSyncAt,
+    lastError: lastRemoteError,
+  };
+}
 
 export function getStore(): StoreSchema {
   if (cachedState) return cachedState;
@@ -172,83 +363,39 @@ export function getStore(): StoreSchema {
     try {
       const raw = fs.readFileSync(DB_PATH, 'utf8');
       const parsed = JSON.parse(raw) as Partial<StoreSchema>;
-      const base = createInitialState();
-      const hasRazorpayKeys = Boolean(process.env.RAZORPAY_KEY_ID?.trim() && process.env.RAZORPAY_KEY_SECRET?.trim());
-
-      // Ensure legacy seed records migrate cleanly to INR and membershipStatus
-      const migratedBooks = (parsed.books || base.books).map((b) => {
-        if ((b.currency as string) !== 'INR') {
-          const seedMatch = SEED_BOOKS.find((s) => s.id === b.id);
-          return {
-            ...b,
-            currency: 'INR' as const,
-            price: seedMatch ? seedMatch.price : Math.max(99, Math.round(b.price * 20)),
-            discountPrice: seedMatch?.discountPrice,
-          };
-        }
-        return { ...b, currency: 'INR' as const };
-      });
-
-      const migratedUsers = (parsed.users || []).map((u) => ({
-        ...u,
-        membershipStatus:
-          u.membershipStatus ||
-          (u.role === 'owner' || u.role === 'admin' || u.role === 'editor' || u.role === 'support'
-            ? 'approved'
-            : u.status === 'suspended'
-              ? 'suspended'
-              : 'approved'),
-      }));
-
-      cachedState = {
-        ...base,
-        ...parsed,
-        books: migratedBooks,
-        users: migratedUsers,
-        homepage: {
-          ...base.homepage,
-          ...(parsed.homepage || {}),
-        },
-        homepageHistory: parsed.homepageHistory || [],
-        favorites: parsed.favorites || [],
-        readingProgress: parsed.readingProgress || [],
-        membershipRequests: parsed.membershipRequests || [],
-        membershipEvents: parsed.membershipEvents || [],
-        webhookEvents: parsed.webhookEvents || [],
-        uploadFailures: parsed.uploadFailures || [],
-        razorpayMeta: {
-          ...base.razorpayMeta,
-          ...(parsed.razorpayMeta || {}),
-        },
-        settings: {
-          ...base.settings,
-          ...(parsed.settings || {}),
-          defaultCurrency: 'INR',
-          razorpayConfigured: hasRazorpayKeys,
-          membership: {
-            ...base.settings.membership,
-            ...(parsed.settings?.membership || {}),
-          },
-        },
-      };
+      cachedState = hydrateParsedState(parsed);
       return cachedState;
-    } catch {
+    } catch (err) {
+      console.error('[VINOTH BOOKS] Failed reading local DB file, preserving backup:', err);
+      try {
+        fs.copyFileSync(DB_PATH, `${DB_PATH}.corrupt.${Date.now()}.bak`);
+      } catch {
+        // Ignore backup error
+      }
       cachedState = createInitialState();
+      if (cachedState.sessionSecret) {
+        setFallbackSessionSecret(cachedState.sessionSecret);
+      }
       saveStore();
       return cachedState;
     }
   }
   cachedState = createInitialState();
+  if (cachedState.sessionSecret) {
+    setFallbackSessionSecret(cachedState.sessionSecret);
+  }
   saveStore();
   return cachedState;
 }
 
 export function saveStore(): void {
   if (!cachedState) return;
-  ensureDirs();
-  const tmpPath = `${DB_PATH}.${process.pid}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(cachedState, null, 2), 'utf8');
-  fs.renameSync(tmpPath, DB_PATH);
+  writeLocalDiskSnapshot(cachedState);
+  enqueueRemoteSync(JSON.stringify(cachedState));
+}
+
+export async function flushStore(): Promise<void> {
+  await remoteWriteQueue;
 }
 
 export function toPublicUser(user: StoredUser, includeInternalNotes = false): PublicUser {

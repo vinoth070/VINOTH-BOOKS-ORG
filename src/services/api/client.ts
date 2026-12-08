@@ -21,6 +21,16 @@ export class ApiError extends Error {
   }
 }
 
+const API_BASE_URL = ((import.meta.env.VITE_API_BASE_URL as string | undefined) || '')
+  .trim()
+  .replace(/\/+$/, '');
+
+function resolveApiUrl(url: string): string {
+  if (/^https?:\/\//i.test(url)) return url;
+  if (!API_BASE_URL) return url;
+  return `${API_BASE_URL}${url.startsWith('/') ? url : `/${url}`}`;
+}
+
 export async function apiRequest<T>(
   url: string,
   options: {
@@ -29,7 +39,9 @@ export async function apiRequest<T>(
     isFormData?: boolean;
   } = {}
 ): Promise<T> {
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = {
+    'X-Requested-With': 'XMLHttpRequest',
+  };
   if (authTokenMemory) {
     headers['Authorization'] = `Bearer ${authTokenMemory}`;
   }
@@ -37,9 +49,11 @@ export async function apiRequest<T>(
     headers['Content-Type'] = 'application/json';
   }
 
-  const res = await fetch(url, {
+  const res = await fetch(resolveApiUrl(url), {
     method: options.method || 'GET',
     headers,
+    credentials: 'include',
+    cache: 'no-store',
     body: options.isFormData
       ? (options.body as FormData)
       : options.body !== undefined
@@ -77,7 +91,9 @@ export function uploadFileWithProgress<T>(
 ): { promise: Promise<T>; abort: () => void } {
   const xhr = new XMLHttpRequest();
   const promise = new Promise<T>((resolve, reject) => {
-    xhr.open('POST', url, true);
+    xhr.open('POST', resolveApiUrl(url), true);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
     if (authTokenMemory) {
       xhr.setRequestHeader('Authorization', `Bearer ${authTokenMemory}`);
     }

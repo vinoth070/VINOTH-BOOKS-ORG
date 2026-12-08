@@ -123,6 +123,18 @@
   select,
   textarea {
     outline-color: var(--accent);
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  button,
+  a {
+    transition-property: color, background-color, border-color, opacity, transform, box-shadow;
+    transition-duration: 180ms;
+    transition-timing-function: var(--ease-settle);
+  }
+
+  button:active:not(:disabled) {
+    transform: scale(0.985);
   }
 
   :focus-visible {

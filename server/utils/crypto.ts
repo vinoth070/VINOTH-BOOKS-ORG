@@ -1,10 +1,16 @@
 import crypto from 'node:crypto';
 
-const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
+let fallbackSecret = crypto.randomBytes(32).toString('hex');
+
+export function setFallbackSessionSecret(secret: string): void {
+  if (secret && secret.length >= 32) {
+    fallbackSecret = secret;
+  }
+}
 
 function getSessionSecret(): string {
   const configured = process.env.SESSION_SECRET?.trim();
-  return configured && configured.length >= 16 ? configured : EPHEMERAL_FALLBACK_SECRET;
+  return configured && configured.length >= 16 ? configured : fallbackSecret;
 }
 
 export function hashPassword(password: string): string {

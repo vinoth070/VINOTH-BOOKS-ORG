@@ -48,7 +48,16 @@ interface NavGroup {
 }
 
 export function AdminPage() {
-  const { user, adminSection, setAdminSection, navigate, logout, refreshStorefront } = useApp();
+  const {
+    user,
+    authLoading,
+    membershipUpdateTick,
+    adminSection,
+    setAdminSection,
+    navigate,
+    logout,
+    refreshStorefront,
+  } = useApp();
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [pendingMembershipCount, setPendingMembershipCount] = useState(0);
@@ -68,7 +77,18 @@ export function AdminPage() {
 
   useEffect(() => {
     void loadPendingBadge();
-  }, [loadPendingBadge, adminSection]);
+  }, [loadPendingBadge, adminSection, membershipUpdateTick]);
+
+  if (authLoading) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[var(--bg)] p-6">
+        <div className="max-w-sm border border-[var(--border-strong)] bg-[var(--surface)] p-8 text-center">
+          <div className="mx-auto h-7 w-7 animate-spin rounded-full border-2 border-[var(--border-strong)] border-t-[var(--accent)]" />
+          <p className="mt-4 text-sm text-[var(--muted)]">Restoring administrator session...</p>
+        </div>
+      </div>
+    );
+  }
 
   if (!user || !isStaff) {
     return (
@@ -82,18 +102,18 @@ export function AdminPage() {
             Sign in with an Owner, Admin, Editor, or Support account to open the VINOTH BOOKS
             Publishing Control Centre.
           </p>
-          <div className="mt-6 flex justify-center gap-3">
+          <div className="mt-6 flex flex-wrap justify-center gap-3">
             <button
               type="button"
               onClick={() => navigate('admin-login')}
-              className="bg-[var(--accent)] px-6 py-3 text-xs font-semibold tracking-wider text-[#FFFCF6] uppercase"
+              className="min-h-[44px] bg-[var(--accent)] px-6 py-3 text-xs font-semibold tracking-wider text-[#FFFCF6] uppercase"
             >
               Admin Sign In
             </button>
             <button
               type="button"
               onClick={() => navigate('home')}
-              className="border border-[var(--border-strong)] px-5 py-3 text-xs font-semibold tracking-wider text-[var(--text-strong)] uppercase"
+              className="min-h-[44px] border border-[var(--border-strong)] px-5 py-3 text-xs font-semibold tracking-wider text-[var(--text-strong)] uppercase"
             >
               Return to Store
             </button>

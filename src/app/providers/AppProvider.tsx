@@ -15,6 +15,9 @@ import type {
 } from '../../types';
 import { apiRequest, setAuthToken } from '../../services/api/client';
 import {
+  consumeGoogleRedirectResult,
+  getActiveFirebaseIdToken,
+  getPendingGoogleRedirectMode,
   signOutFirebase,
   subscribePublishedBooksSignal,
 } from '../../services/firebase/client';
@@ -64,6 +67,10 @@ interface AppContextValue {
   refreshStorefront: () => Promise<void>;
 
   user: PublicUser | null;
+  authLoading: boolean;
+  authError: string | null;
+  clearAuthError: () => void;
+  membershipUpdateTick: number;
   authStatus: {
     ownerClaimed: boolean;
     ownerEmail: string;
@@ -116,9 +123,12 @@ interface AppContextValue {
 const AppContext = createContext<AppContextValue | null>(null);
 
 const CART_STORAGE_KEY = 'vinoth-books-cart-ids';
-const GOOGLE_REDIRECT_MODE_KEY = 'vinoth-books-google-redirect-mode';
 
-function detectInitialInvite(): { view: AppView; token: string | null } {
+function isStaffRole(role: PublicUser['role']): boolean {
+  return ['owner', 'admin', 'editor', 'support'].includes(role);
+}
+
+function detectInitialRoute(): { view: AppView; token: string | null } {
   try {
     const params = new URLSearchParams(window.location.search);
     const token = params.get('token');
@@ -127,27 +137,24 @@ function detectInitialInvite(): { view: AppView; token: string | null } {
       return { view: 'invite', token };
     }
 
-    const savedMode = sessionStorage.getItem(GOOGLE_REDIRECT_MODE_KEY);
-
-    if (
-      savedMode === 'signin' ||
-      savedMode === 'signup' ||
-      savedMode === 'admin-login'
-    ) {
-      sessionStorage.removeItem(GOOGLE_REDIRECT_MODE_KEY);
-      return { view: savedMode, token: null };
+    // Non-destructive read: AppProvider's single-execution bootstrap will consume & clear this once
+    const pendingGoogleMode = getPendingGoogleRedirectMode();
+    if (pendingGoogleMode) {
+      return { view: pendingGoogleMode, token: null };
     }
   } catch {
-    // Ignore storage errors
+    // Ignore storage/URL errors
   }
 
   return { view: 'home', token: null };
 }
 
+let appAuthBootstrapPromise: Promise<void> | null = null;
+
 export function AppProvider({ children }: { children: React.ReactNode }) {
-  const initialInvite = detectInitialInvite();
-  const [view, setView] = useState<AppView>(initialInvite.view);
-  const [inviteToken, setInviteToken] = useState<string | null>(initialInvite.token);
+  const initialRoute = detectInitialRoute();
+  const [view, setView] = useState<AppView>(initialRoute.view);
+  const [inviteToken, setInviteToken] = useState<string | null>(initialRoute.token);
   const [accountTab, setAccountTab] = useState('library');
   const [adminSection, setAdminSection] = useState('overview');
 
@@ -160,6 +167,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [storeError, setStoreError] = useState<string | null>(null);
 
   const [user, setUser] = useState<PublicUser | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [membershipUpdateTick, setMembershipUpdateTick] = useState(0);
   const [authStatus, setAuthStatus] = useState<AppContextValue['authStatus']>(null);
 
   const [library, setLibrary] = useState<LibraryBookRecord[]>([]);
@@ -272,6 +282,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const clearAuthError = useCallback(() => {
+    setAuthError(null);
+  }, []);
+
   const refreshUser = useCallback(async () => {
     try {
       const data = await apiRequest<{ user: PublicUser }>('/api/auth/me');
@@ -280,6 +294,106 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setUser(null);
     }
   }, []);
+
+  // Single-execution startup authentication & mobile Google redirect completion
+  useEffect(() => {
+    let active = true;
+
+    const runBootstrap = async () => {
+      try {
+        // 1. Check if returning from a Firebase Google redirect (runs exactly once per page load)
+        const { result: redirectResult, mode: redirectMode } = await consumeGoogleRedirectResult();
+
+        if (redirectResult) {
+          const loginContext = redirectMode === 'admin-login' ? 'admin' : 'customer';
+          const res = await apiRequest<{
+            token: string;
+            user: PublicUser;
+            membershipRequestCreated?: boolean;
+          }>('/api/auth/google', {
+            method: 'POST',
+            body: { idToken: redirectResult.idToken, loginContext },
+          });
+
+          if (!active) return;
+          setAuthToken(res.token);
+          setUser(res.user);
+          setAuthError(null);
+          void refreshAuthStatus();
+          void refreshCustomerData();
+
+          if (redirectMode === 'admin-login' && isStaffRole(res.user.role)) {
+            notify(`Signed in to Admin Studio as ${res.user.name}.`, 'success');
+            navigate('admin');
+          } else if (!isStaffRole(res.user.role) && res.user.membershipStatus !== 'approved') {
+            notify(
+              res.user.membershipStatus === 'pending'
+                ? 'Signed in with Google. Your membership request has been submitted for administrator approval.'
+                : `Signed in as ${res.user.name}. Check your membership status below.`,
+              'info'
+            );
+            navigate('account', { accountTab: 'membership' });
+          } else {
+            notify(`Signed in with Google as ${res.user.name}.`, 'success');
+            navigate('account', { accountTab: 'library' });
+          }
+          return;
+        }
+
+        // 2. Otherwise restore existing session from HttpOnly cookie
+        try {
+          const me = await apiRequest<{ user: PublicUser }>('/api/auth/me');
+          if (!active) return;
+          setUser(me.user);
+          void refreshCustomerData();
+          return;
+        } catch {
+          // No active cookie session; check if Firebase still holds a live Google session
+        }
+
+        // 3. Fallback: recover active Firebase Google session if mobile browser cleared cookie
+        const fbIdToken = await getActiveFirebaseIdToken();
+        if (fbIdToken && active) {
+          try {
+            const res = await apiRequest<{ token: string; user: PublicUser }>('/api/auth/google', {
+              method: 'POST',
+              body: { idToken: fbIdToken, loginContext: 'customer' },
+            });
+            if (!active) return;
+            setAuthToken(res.token);
+            setUser(res.user);
+            void refreshCustomerData();
+          } catch {
+            // Silent fallback failure: keep user logged out cleanly without looping
+          }
+        }
+      } catch (err) {
+        if (!active) return;
+        const message =
+          err instanceof Error ? err.message : 'Unable to complete Google Sign-In. Please try again.';
+        setAuthError(message);
+        notify(message, 'error');
+        // If admin-login Google verification failed, clear Firebase user to avoid stale state
+        await signOutFirebase();
+      } finally {
+        if (active) {
+          setAuthLoading(false);
+        }
+      }
+    };
+
+    if (!appAuthBootstrapPromise) {
+      appAuthBootstrapPromise = runBootstrap();
+    } else {
+      void appAuthBootstrapPromise.finally(() => {
+        if (active) setAuthLoading(false);
+      });
+    }
+
+    return () => {
+      active = false;
+    };
+  }, [navigate, notify, refreshAuthStatus, refreshCustomerData]);
 
   useEffect(() => {
     void refreshStorefront();
@@ -303,6 +417,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           ) {
             void refreshStorefront();
             void refreshAuthStatus();
+          } else if (parsed.type === 'membership') {
+            setMembershipUpdateTick((prev) => prev + 1);
+            void refreshUser();
           }
         } catch {
           // Ignore malformed event
@@ -316,7 +433,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       unsubFirestore();
       eventSource?.close();
     };
-  }, [refreshStorefront, refreshAuthStatus]);
+  }, [refreshStorefront, refreshAuthStatus, refreshUser]);
 
   useEffect(() => {
     if (restoredCartRef.current || books.length === 0) return;
@@ -369,6 +486,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
 
   const logout = useCallback(async () => {
+    try {
+      await apiRequest('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // Continue client sign-out even if server logout fails
+    }
     await signOutFirebase();
     setAuthToken(null);
     setUser(null);
@@ -565,6 +687,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         storeError,
         refreshStorefront,
         user,
+        authLoading,
+        authError,
+        clearAuthError,
+        membershipUpdateTick,
         authStatus,
         setAuthenticatedSession,
         logout,

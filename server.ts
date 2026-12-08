@@ -25,8 +25,11 @@ import {
   computeAnalytics,
   computeStorageUsage,
   enrichBook,
+  flushStore,
+  getPersistenceStatus,
   getRazorpayConfigStatus,
   getStore,
+  initStorePersistence,
   saveStore,
   toPublicUser,
   type StoredUser,
@@ -44,15 +47,19 @@ import {
 } from './server/utils/crypto.js';
 import { buildDigitalEditionPdf } from './server/utils/ebookGenerator.js';
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const OWNER_EMAIL = (process.env.OWNER_EMAIL || 'kalikalivino17@gmail.com').trim().toLowerCase();
+const SESSION_COOKIE_NAME = 'vb_session';
+const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
 
 // =========================================================================
 // LIVE CROSS-DEVICE SYNC (SERVER-SENT EVENTS)
 // =========================================================================
 const sseClients = new Set<Response>();
 
-function broadcastPublicUpdate(kind: 'catalog' | 'homepage' | 'settings' | 'announcements') {
+function broadcastPublicUpdate(
+  kind: 'catalog' | 'homepage' | 'settings' | 'announcements' | 'membership'
+) {
   const payload = `data: ${JSON.stringify({ type: kind, at: new Date().toISOString() })}\n\n`;
   for (const client of sseClients) {
     try {
@@ -93,6 +100,7 @@ function rateLimit(maxHits: number, windowMs: number) {
 // =========================================================================
 interface AuthRequest extends Request {
   authUser?: StoredUser;
+  authViaCookie?: boolean;
 }
 
 const ADMIN_ROLES: UserRole[] = ['owner', 'admin', 'editor', 'support'];
@@ -103,8 +111,63 @@ function extractBearer(req: Request): string | null {
   return header.slice(7).trim();
 }
 
+function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) {
+      try {
+        out[key] = decodeURIComponent(val);
+      } catch {
+        out[key] = val;
+      }
+    }
+  }
+  return out;
+}
+
+function extractSessionCookie(req: Request): string | null {
+  const cookies = parseCookies(req.headers.cookie);
+  return cookies[SESSION_COOKIE_NAME] || null;
+}
+
+function isSecureRequest(req: Request): boolean {
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+  return req.secure || forwardedProto === 'https' || process.env.NODE_ENV === 'production';
+}
+
+function buildSessionCookieHeader(req: Request, value: string, maxAgeSeconds: number): string {
+  const secure = isSecureRequest(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(value)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${maxAgeSeconds}`,
+  ];
+  if (secure) {
+    parts.push('SameSite=None', 'Secure', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  return parts.join('; ');
+}
+
+function setSessionCookie(req: Request, res: Response, token: string): void {
+  res.setHeader('Set-Cookie', buildSessionCookieHeader(req, token, SESSION_TTL_SECONDS));
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  res.setHeader('Set-Cookie', buildSessionCookieHeader(req, '', 0));
+}
+
 function attachUser(req: AuthRequest, _res: Response, next: NextFunction) {
-  const token = extractBearer(req);
+  const bearer = extractBearer(req);
+  const cookieToken = !bearer ? extractSessionCookie(req) : null;
+  const token = bearer || cookieToken;
   if (token) {
     const payload = verifyToken(token);
     if (payload?.uid) {
@@ -112,10 +175,41 @@ function attachUser(req: AuthRequest, _res: Response, next: NextFunction) {
       const user = store.users.find((u) => u.id === payload.uid);
       if (user) {
         req.authUser = user;
+        req.authViaCookie = Boolean(cookieToken && !bearer);
       }
     }
   }
   next();
+}
+
+function enforceCookieCsrf(req: AuthRequest, res: Response, next: NextFunction) {
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    return next();
+  }
+  if (req.path === '/api/webhooks/razorpay') {
+    return next();
+  }
+  if (!req.authViaCookie) {
+    return next();
+  }
+  const requestedWith = String(req.headers['x-requested-with'] || '');
+  if (requestedWith === 'XMLHttpRequest') {
+    return next();
+  }
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  const originHeader = String(req.headers.origin || req.headers.referer || '');
+  if (host && originHeader) {
+    try {
+      const parsedOrigin = new URL(originHeader);
+      if (parsedOrigin.host === host) {
+        return next();
+      }
+    } catch {
+      // Invalid Origin URL
+    }
+  }
+  return res.status(403).json({ error: 'Cross-site request validation failed.' });
 }
 
 function requireAuth(req: AuthRequest, res: Response, next: NextFunction) {
@@ -579,8 +673,11 @@ function getRazorpayCredentials(): { keyId: string; keySecret: string; configure
 }
 
 async function startServer() {
+  await initStorePersistence();
+
   const app = express();
   app.set('trust proxy', 1);
+  app.set('etag', false);
 
   // Capture raw body for Razorpay webhook HMAC-SHA256 verification
   app.use(
@@ -592,10 +689,28 @@ async function startServer() {
     })
   );
 
+  // Never cache dynamic API JSON responses across mobile/desktop browsers or proxies
+  app.use('/api', (req, res, next) => {
+    if (req.path !== '/public/events') {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
+    }
+    next();
+  });
+
   // Public uploaded assets (covers, spines, previews, sample PDFs, avatars — NEVER protected ebooks)
   app.use('/uploads/public', express.static(UPLOADS_PUBLIC_DIR, { maxAge: '7d' }));
 
   app.use(attachUser);
+  app.use('/api', enforceCookieCsrf);
+
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      ok: true,
+      persistence: getPersistenceStatus(),
+    });
+  });
 
   // =========================================================================
   // RAZORPAY WEBHOOK ENDPOINT (Raw body HMAC-SHA256 + Idempotency)
@@ -828,6 +943,7 @@ async function startServer() {
     });
 
     const token = signToken({ uid: owner.id, email: owner.email, role: owner.role });
+    setSessionCookie(req, res, token);
     return res.status(201).json({ token, user: toPublicUser(owner, true) });
   });
 
@@ -880,17 +996,22 @@ async function startServer() {
     store.users.push(user);
 
     if (!isOwnerEmail) {
-      store.membershipRequests.unshift({
-        id: generateId('mreq'),
-        userId: user.id,
-        name: user.name,
-        email: user.email,
-        phone: user.phone,
-        emailVerified: user.emailVerified,
-        status: initialMembershipStatus,
-        requestedAt: now,
-        source: 'self_registration',
-      });
+      const existingReq = store.membershipRequests.find(
+        (r) => r.userId === user.id || r.email === user.email
+      );
+      if (!existingReq) {
+        store.membershipRequests.unshift({
+          id: generateId('mreq'),
+          userId: user.id,
+          name: user.name,
+          email: user.email,
+          phone: user.phone,
+          emailVerified: user.emailVerified,
+          status: initialMembershipStatus,
+          requestedAt: now,
+          source: 'self_registration',
+        });
+      }
       store.membershipEvents.unshift({
         id: generateId('mev'),
         userId: user.id,
@@ -904,8 +1025,12 @@ async function startServer() {
     }
 
     saveStore();
+    if (!isOwnerEmail) {
+      broadcastPublicUpdate('membership');
+    }
 
     const token = signToken({ uid: user.id, email: user.email, role: user.role });
+    setSessionCookie(req, res, token);
     return res.status(201).json({
       token,
       user: toPublicUser(user, false),
@@ -948,10 +1073,16 @@ async function startServer() {
     saveStore();
 
     const token = signToken({ uid: user.id, email: user.email, role: user.role });
+    setSessionCookie(req, res, token);
     return res.json({
       token,
       user: toPublicUser(user, ADMIN_ROLES.includes(user.role)),
     });
+  });
+
+  app.post('/api/auth/logout', (req: Request, res: Response) => {
+    clearSessionCookie(req, res);
+    return res.json({ ok: true, message: 'Signed out successfully.' });
   });
 
   // Admin-invited member password setup (secure single-use invitation link)
@@ -1005,6 +1136,7 @@ async function startServer() {
     saveStore();
 
     const authToken = signToken({ uid: user.id, email: user.email, role: user.role });
+    setSessionCookie(req, res, authToken);
     return res.json({
       token: authToken,
       user: toPublicUser(user, false),
@@ -1012,20 +1144,36 @@ async function startServer() {
     });
   });
 
-  app.post('/api/auth/google', rateLimit(20, 60_000), async (req: Request, res: Response) => {
+  app.post('/api/auth/google', rateLimit(25, 60_000), async (req: Request, res: Response) => {
     const idToken = String(req.body?.idToken || '').trim();
+    const loginContext = req.body?.loginContext === 'admin' ? 'admin' : 'customer';
+
     if (!idToken) {
       return res.status(400).json({ error: 'Missing Google authentication token.' });
     }
     const verified = await verifyFirebaseGoogleIdToken(idToken);
     if (!verified) {
-      return res.status(401).json({ error: 'Unable to verify Google account credentials.' });
+      return res.status(401).json({
+        error: 'Unable to verify Google account credentials. Please try signing in again.',
+      });
     }
 
     const store = getStore();
     const now = new Date().toISOString();
     let user = store.users.find((u) => u.email === verified.email);
     const isOwner = verified.email === store.ownerEmail;
+
+    // Strict separation between Administrator Portal and Reader/Customer authentication
+    if (loginContext === 'admin') {
+      const hasStaffAccess = isOwner || (user ? ADMIN_ROLES.includes(user.role) : false);
+      if (!hasStaffAccess) {
+        return res.status(403).json({
+          error: `Google account (${verified.email}) does not have administrator permissions.`,
+        });
+      }
+    }
+
+    let createdMembershipRequest = false;
 
     if (!user) {
       if (!isOwner && !store.settings.membership.registrationsOpen) {
@@ -1055,15 +1203,31 @@ async function startServer() {
       store.users.push(user);
 
       if (!isOwner) {
-        store.membershipRequests.unshift({
-          id: generateId('mreq'),
+        const existingReq = store.membershipRequests.find(
+          (r) => r.userId === user!.id || r.email === user!.email
+        );
+        if (!existingReq) {
+          store.membershipRequests.unshift({
+            id: generateId('mreq'),
+            userId: user.id,
+            name: user.name,
+            email: user.email,
+            emailVerified: true,
+            status: initialStatus,
+            requestedAt: now,
+            source: 'google_signin',
+          });
+          createdMembershipRequest = true;
+        }
+        store.membershipEvents.unshift({
+          id: generateId('mev'),
           userId: user.id,
-          name: user.name,
-          email: user.email,
-          emailVerified: true,
-          status: initialStatus,
-          requestedAt: now,
-          source: 'google_signin',
+          actorId: user.id,
+          actorEmail: user.email,
+          fromStatus: 'none',
+          toStatus: initialStatus,
+          note: 'Signed up via Google Sign-In.',
+          createdAt: now,
         });
       }
     } else {
@@ -1080,11 +1244,43 @@ async function startServer() {
       user.emailVerified = true;
       user.avatarUrl = verified.photoUrl || user.avatarUrl;
       user.lastActiveAt = now;
+
+      // Ensure existing non-staff pending accounts are never missing from Admin Membership Requests
+      if (!isOwner && !ADMIN_ROLES.includes(user.role) && user.membershipStatus === 'pending') {
+        const existingReq = store.membershipRequests.find(
+          (r) => r.userId === user!.id || r.email === user!.email
+        );
+        if (!existingReq) {
+          store.membershipRequests.unshift({
+            id: generateId('mreq'),
+            userId: user.id,
+            name: user.name,
+            email: user.email,
+            phone: user.phone,
+            emailVerified: true,
+            status: 'pending',
+            requestedAt: user.createdAt || now,
+            source: 'google_signin',
+          });
+          createdMembershipRequest = true;
+        }
+      }
     }
+
     saveStore();
+    await flushStore();
+
+    if (createdMembershipRequest) {
+      broadcastPublicUpdate('membership');
+    }
 
     const token = signToken({ uid: user.id, email: user.email, role: user.role });
-    return res.json({ token, user: toPublicUser(user, ADMIN_ROLES.includes(user.role)) });
+    setSessionCookie(req, res, token);
+    return res.json({
+      token,
+      user: toPublicUser(user, ADMIN_ROLES.includes(user.role)),
+      membershipRequestCreated: createdMembershipRequest,
+    });
   });
 
   app.post('/api/auth/verify-email', requireAuth, (req: AuthRequest, res: Response) => {
@@ -2364,7 +2560,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/admin/membership/:userId/decision', requireRoles('owner', 'admin'), (req: AuthRequest, res: Response) => {
+  app.post('/api/admin/membership/:userId/decision', requireRoles('owner', 'admin'), async (req: AuthRequest, res: Response) => {
     const schema = z.object({
       decision: z.enum(['approve', 'reject', 'suspend', 'restore']),
       internalNote: z.string().trim().max(500).optional(),
@@ -2394,6 +2590,8 @@ async function startServer() {
       parsed.data.internalNote
     );
     saveStore();
+    await flushStore();
+    broadcastPublicUpdate('membership');
 
     return res.json({
       user: toPublicUser(target, true),
@@ -2938,15 +3136,16 @@ async function startServer() {
     });
   });
 
-  app.put('/api/admin/design/draft', requireRoles('owner', 'admin', 'editor'), (req: AuthRequest, res: Response) => {
+  app.put('/api/admin/design/draft', requireRoles('owner', 'admin', 'editor'), async (req: AuthRequest, res: Response) => {
     const store = getStore();
     const base = store.homepageDraft || store.homepage;
     store.homepageDraft = sanitizeHomepagePayload((req.body || {}) as Record<string, unknown>, base);
     saveStore();
+    await flushStore();
     return res.json({ draft: store.homepageDraft, message: 'Draft saved (not yet live to visitors).' });
   });
 
-  app.post('/api/admin/design/publish', requireRoles('owner', 'admin', 'editor'), (req: AuthRequest, res: Response) => {
+  app.post('/api/admin/design/publish', requireRoles('owner', 'admin', 'editor'), async (req: AuthRequest, res: Response) => {
     const store = getStore();
     const prevSnapshot = { ...store.homepage };
     const source = req.body && Object.keys(req.body).length > 0
@@ -2960,6 +3159,7 @@ async function startServer() {
     store.homepage = { ...source, updatedAt: new Date().toISOString() };
     store.homepageDraft = undefined;
     saveStore();
+    await flushStore();
     broadcastPublicUpdate('homepage');
 
     appendAuditLog({
@@ -3242,7 +3442,7 @@ async function startServer() {
     });
   });
 
-  app.put('/api/admin/settings', requireRoles('owner', 'admin'), (req: AuthRequest, res: Response) => {
+  app.put('/api/admin/settings', requireRoles('owner', 'admin'), async (req: AuthRequest, res: Response) => {
     const store = getStore();
     const b = req.body || {};
     if (typeof b.storeName === 'string' && b.storeName.trim()) {
@@ -3281,6 +3481,7 @@ async function startServer() {
     store.settings.defaultCurrency = 'INR';
     store.settings.updatedAt = new Date().toISOString();
     saveStore();
+    await flushStore();
     broadcastPublicUpdate('settings');
 
     appendAuditLog({

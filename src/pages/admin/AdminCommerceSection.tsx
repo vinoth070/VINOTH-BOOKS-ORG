@@ -44,7 +44,7 @@ export function AdminCommerceSection({
   section: 'customers' | 'membership' | 'add-member' | 'orders' | 'payments' | 'coupons';
   onMembershipChanged: () => void;
 }) {
-  const { notify } = useApp();
+  const { notify, membershipUpdateTick } = useApp();
 
   const [customers, setCustomers] = useState<CustomerRow[]>([]);
   const [requests, setRequests] = useState<MembershipRequest[]>([]);
@@ -131,7 +131,7 @@ export function AdminCommerceSection({
 
   useEffect(() => {
     void loadData();
-  }, [section]);
+  }, [section, membershipUpdateTick]);
 
   const handleMembershipDecision = async (
     userId: string,

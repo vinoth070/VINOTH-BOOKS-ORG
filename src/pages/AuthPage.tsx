@@ -18,13 +18,13 @@ import { useApp } from '../app/providers/AppProvider';
 import { apiRequest } from '../services/api/client';
 import {
   signInWithGoogleFirebase,
-  getGoogleRedirectResult,
+  signOutFirebase,
 } from '../services/firebase/client';
 import type { PublicUser } from '../types';
 import { ThemeToggle } from '../components/ui/ThemeToggle';
 
 type AuthMode = 'signin' | 'signup' | 'forgot-password' | 'admin-login' | 'invite';
-const GOOGLE_REDIRECT_MODE_KEY = 'vinoth-books-google-redirect-mode';
+
 function passwordStrength(pw: string): { score: number; label: string } {
   let score = 0;
   if (pw.length >= 8) score++;
@@ -42,6 +42,9 @@ export function AuthPage({ mode }: { mode: AuthMode }) {
     pendingCheckoutBook,
     setPendingCheckoutBook,
     authStatus,
+    authLoading,
+    authError,
+    clearAuthError,
     inviteToken,
     notify,
   } = useApp();
@@ -309,113 +312,68 @@ export function AuthPage({ mode }: { mode: AuthMode }) {
     }
   };
 
-  // Google Sign-In: supports both popup and mobile redirect flows.
- const handleGoogleSignIn = async () => {
-  setError(null);
-  setGoogleBusy(true);
-
-  try {
-    // Preserve the current login page before mobile redirect.
-    try {
-      sessionStorage.setItem(GOOGLE_REDIRECT_MODE_KEY, mode);
-    } catch {
-      // Continue sign-in even if session storage is unavailable.
-    }
-
-    const result = await signInWithGoogleFirebase();
-
-    // Keep the saved mode when mobile redirect is in progress.
-    if (result.redirecting) return;
-
-    // Popup login: remove the saved mode.
-    try {
-      sessionStorage.removeItem(GOOGLE_REDIRECT_MODE_KEY);
-    } catch {
-      // Ignore storage errors.
-    }
-
-    const res = await apiRequest<{ token: string; user: PublicUser }>(
-      '/api/auth/google',
-      {
-        method: 'POST',
-        body: JSON.stringify({ idToken: result.idToken }),
-      }
-    );
-
-    if (mode === 'admin-login' && !isStaffUser(res.user)) {
-      throw new Error(
-        `Google account (${res.user.email}) is not assigned an administrator role.`
-      );
-    }
-
-    setAuthenticatedSession(res.token, res.user);
-    notify(`Signed in with Google as ${res.user.name}.`, 'success');
-    completeSignInRouting(res.user);
-  } catch (err) {
-    try {
-      sessionStorage.removeItem(GOOGLE_REDIRECT_MODE_KEY);
-    } catch {
-      // Ignore storage errors.
-    }
-
-    setError(err instanceof Error ? err.message : 'Google sign-in failed.');
-  } finally {
-    setGoogleBusy(false);
-  }
-};
-
-      
-
-  // Complete Google redirect sign-in after the browser returns to this page.
+  // Sync any top-level Google redirect error into the form banner once
   useEffect(() => {
-    let cancelled = false;
+    if (authError) {
+      setError(authError);
+      clearAuthError();
+    }
+  }, [authError, clearAuthError]);
 
-    const finishRedirectSignIn = async () => {
-      try {
-        const result = await getGoogleRedirectResult();
+  // Google Sign-In: popup-first across desktop & mobile, with single-run redirect fallback in AppProvider.
+  const handleGoogleSignIn = async () => {
+    if (googleBusy || authLoading) return;
+    setError(null);
+    clearAuthError();
+    setGoogleBusy(true);
 
-        if (cancelled || !result) return;
+    const googleMode =
+      mode === 'admin-login' ? 'admin-login' : mode === 'signup' ? 'signup' : 'signin';
 
-        setGoogleBusy(true);
+    try {
+      const result = await signInWithGoogleFirebase(googleMode);
 
-        const res = await apiRequest<{ token: string; user: PublicUser }>(
-          '/api/auth/google',
-          {
-            method: 'POST',
-            body: JSON.stringify({ idToken: result.idToken }),
-          }
+      // Redirect initiated (only when popup was blocked/unsupported): AppProvider handles completion on return.
+      if (result.redirecting) return;
+
+      const res = await apiRequest<{
+        token: string;
+        user: PublicUser;
+        membershipRequestCreated?: boolean;
+      }>('/api/auth/google', {
+        method: 'POST',
+        body: {
+          idToken: result.idToken,
+          loginContext: mode === 'admin-login' ? 'admin' : 'customer',
+        },
+      });
+
+      if (mode === 'admin-login' && !isStaffUser(res.user)) {
+        await signOutFirebase();
+        throw new Error(
+          `Google account (${res.user.email}) is not assigned an administrator role.`
         );
-
-        if (cancelled) return;
-
-        if (mode === 'admin-login' && !isStaffUser(res.user)) {
-          throw new Error(
-            `Google account (${res.user.email}) is not assigned an administrator role.`
-          );
-        }
-
-        setAuthenticatedSession(res.token, res.user);
-        notify(`Signed in with Google as ${res.user.name}.`, 'success');
-        completeSignInRouting(res.user);
-      } catch (err) {
-        if (!cancelled) {
-          setError(
-            err instanceof Error
-              ? err.message
-              : 'Google redirect sign-in failed.'
-          );
-        }
-      } finally {
-        if (!cancelled) setGoogleBusy(false);
       }
-    };
 
-    void finishRedirectSignIn();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [mode]);
+      setAuthenticatedSession(res.token, res.user);
+      if (res.membershipRequestCreated && res.user.membershipStatus === 'pending') {
+        notify(
+          `Signed in with Google as ${res.user.name}. Your membership request has been sent for approval.`,
+          'success'
+        );
+      } else {
+        notify(`Signed in with Google as ${res.user.name}.`, 'success');
+      }
+      completeSignInRouting(res.user);
+    } catch (err) {
+      if (mode === 'admin-login') {
+        await signOutFirebase();
+      }
+      setError(err instanceof Error ? err.message : 'Google sign-in failed.');
+    } finally {
+      setGoogleBusy(false);
+    }
+  };
 
   const pwStrength = passwordStrength(password);
 
@@ -488,23 +446,32 @@ export function AuthPage({ mode }: { mode: AuthMode }) {
       </aside>
 
       {/* Right Interactive Form Column */}
-      <main className="flex min-h-screen flex-col justify-between p-5 sm:p-10 lg:col-span-7">
-        <div className="flex items-center justify-between">
+      <main className="flex min-h-screen flex-col justify-between px-4 py-5 sm:p-10 lg:col-span-7">
+        <div className="flex items-center justify-between gap-3">
           <button
             type="button"
             onClick={() => navigate('home')}
-            className="inline-flex items-center gap-2 text-xs font-semibold tracking-wider text-[var(--muted)] uppercase transition-colors hover:text-[var(--text-strong)]"
+            className="inline-flex min-h-[44px] items-center gap-2 text-xs font-semibold tracking-wider text-[var(--muted)] uppercase transition-colors hover:text-[var(--text-strong)]"
           >
             <ArrowLeft size={14} />
             Back to Bookshelf
           </button>
-          <ThemeToggle />
+          <ThemeToggle compact />
         </div>
 
-        <div className="mx-auto my-10 w-full max-w-md">
-          {/* Pending Membership Confirmation Screen */}
-          {pendingNotice ? (
-            <div className="border border-[var(--border-strong)] bg-[var(--surface)] p-7">
+        <div className="mx-auto my-8 w-full max-w-md sm:my-10">
+          {authLoading ? (
+            <div className="border border-[var(--border-strong)] bg-[var(--surface)] p-8 text-center">
+              <div className="mx-auto h-7 w-7 animate-spin rounded-full border-2 border-[var(--border-strong)] border-t-[var(--accent)]" />
+              <h1 className="font-editorial mt-5 text-2xl font-semibold text-[var(--text-strong)]">
+                Completing Sign-In
+              </h1>
+              <p className="mt-2 text-sm text-[var(--muted)]">
+                Verifying your account session securely...
+              </p>
+            </div>
+          ) : pendingNotice ? (
+            <div className="border border-[var(--border-strong)] bg-[var(--surface)] p-6 sm:p-7">
               <div className="flex items-center gap-3 text-[var(--accent)]">
                 <Clock size={22} />
                 <span className="text-xs font-semibold tracking-[0.16em] uppercase">

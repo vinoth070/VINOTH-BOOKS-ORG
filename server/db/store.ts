@@ -39,9 +39,22 @@ import { generateId, maskRazorpayKeyId, setFallbackSessionSecret } from '../util
 import {
   detectConfiguredRemoteBackend,
   readRemoteSnapshot,
+  RemotePersistenceError,
   writeRemoteSnapshot,
   type PersistenceStatus,
 } from './remotePersistence.js';
+
+export class PersistenceError extends Error {
+  statusCode: number;
+  transient: boolean;
+
+  constructor(message: string, options?: { statusCode?: number; transient?: boolean }) {
+    super(message);
+    this.name = 'PersistenceError';
+    this.statusCode = options?.statusCode ?? 503;
+    this.transient = options?.transient ?? true;
+  }
+}
 
 export interface StoredUser extends PublicUser {
   passwordHash?: string;
@@ -251,9 +264,15 @@ function hydrateParsedState(parsed: Partial<StoreSchema>): StoreSchema {
 let cachedState: StoreSchema | null = null;
 let remoteHydrated = false;
 let remoteWriteDisabled = false;
+let startupHydrationFailed = false;
 let lastRemoteSyncAt: string | undefined;
 let lastRemoteError: string | undefined;
 let remoteWriteQueue: Promise<void> = Promise.resolve();
+let lastEnqueuedWrite: Promise<void> = Promise.resolve();
+let pendingRemoteWrites = 0;
+let isShuttingDown = false;
+let recoveryTimer: ReturnType<typeof setInterval> | null = null;
+let recoveryInProgress = false;
 
 function writeLocalDiskSnapshot(state: StoreSchema): void {
   ensureDirs();
@@ -263,57 +282,142 @@ function writeLocalDiskSnapshot(state: StoreSchema): void {
   fs.renameSync(tmpPath, DB_PATH);
 }
 
-function enqueueRemoteSync(serialized: string): void {
-  const remoteBackend = detectConfiguredRemoteBackend();
-  if (!remoteBackend || remoteWriteDisabled) return;
-
-  remoteWriteQueue = remoteWriteQueue
-    .then(async () => {
-      await writeRemoteSnapshot(serialized);
-      lastRemoteSyncAt = new Date().toISOString();
-      lastRemoteError = undefined;
-    })
-    .catch((err) => {
-      lastRemoteError = err instanceof Error ? err.message : String(err);
-      console.error(`[VINOTH BOOKS] Remote ${remoteBackend} persistence error:`, lastRemoteError);
-    });
+function loadLocalOrInitialStateWithoutSaving(): StoreSchema {
+  ensureDirs();
+  if (fs.existsSync(DB_PATH)) {
+    try {
+      const raw = fs.readFileSync(DB_PATH, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<StoreSchema>;
+      return hydrateParsedState(parsed);
+    } catch (err) {
+      console.error('[VINOTH BOOKS] Failed reading local DB file during initial load, preserving backup:', err);
+      try {
+        fs.copyFileSync(DB_PATH, `${DB_PATH}.corrupt.${Date.now()}.bak`);
+      } catch {
+        // Ignore backup error
+      }
+    }
+  }
+  const initial = createInitialState();
+  if (initial.sessionSecret) {
+    setFallbackSessionSecret(initial.sessionSecret);
+  }
+  return initial;
 }
 
-export async function initStorePersistence(): Promise<void> {
+function stopRecoveryTimer(): void {
+  if (recoveryTimer) {
+    clearInterval(recoveryTimer);
+    recoveryTimer = null;
+  }
+}
+
+function scheduleStartupRecovery(): void {
+  if (recoveryTimer || isShuttingDown) return;
+  recoveryTimer = setInterval(() => {
+    if (isShuttingDown || !startupHydrationFailed || recoveryInProgress) return;
+    recoveryInProgress = true;
+    void initStorePersistence({ isBackgroundRetry: true }).finally(() => {
+      recoveryInProgress = false;
+    });
+  }, 30_000);
+  if (typeof recoveryTimer.unref === 'function') {
+    recoveryTimer.unref();
+  }
+}
+
+function enqueueRemoteSync(serialized: string): Promise<void> {
+  const remoteBackend = detectConfiguredRemoteBackend();
+  if (!remoteBackend) {
+    return Promise.resolve();
+  }
+  if (remoteWriteDisabled || startupHydrationFailed) {
+    return Promise.reject(
+      new PersistenceError(
+        lastRemoteError || `Remote ${remoteBackend} persistence is unavailable.`,
+        { statusCode: 503, transient: true }
+      )
+    );
+  }
+
+  pendingRemoteWrites += 1;
+  const writePromise = remoteWriteQueue.then(async () => {
+    try {
+      await writeRemoteSnapshot(serialized, { maxAttempts: 3, baseDelayMs: 300 });
+      lastRemoteSyncAt = new Date().toISOString();
+      lastRemoteError = undefined;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      lastRemoteError = message;
+      console.error(`[VINOTH BOOKS] Remote ${remoteBackend} persistence error:`, message);
+      throw new PersistenceError(`Remote ${remoteBackend} save failed: ${message}`, {
+        statusCode: 503,
+        transient: err instanceof RemotePersistenceError ? err.transient : true,
+      });
+    } finally {
+      pendingRemoteWrites = Math.max(0, pendingRemoteWrites - 1);
+    }
+  });
+
+  // Detach rejection on the shared queue chain so subsequent writes still execute cleanly
+  remoteWriteQueue = writePromise.catch(() => undefined);
+  lastEnqueuedWrite = writePromise;
+  return writePromise;
+}
+
+export async function initStorePersistence(options?: {
+  isBackgroundRetry?: boolean;
+}): Promise<{ ready: boolean; error?: string }> {
   ensureDirs();
   const remoteBackend = detectConfiguredRemoteBackend();
 
   if (remoteBackend) {
     try {
-      const snap = await readRemoteSnapshot();
+      const snap = await readRemoteSnapshot({
+        maxAttempts: options?.isBackgroundRetry ? 2 : 4,
+        baseDelayMs: 500,
+      });
       if (snap.found && snap.json) {
         const parsed = JSON.parse(snap.json) as Partial<StoreSchema>;
         cachedState = hydrateParsedState(parsed);
         remoteHydrated = true;
+        remoteWriteDisabled = false;
+        startupHydrationFailed = false;
         lastRemoteSyncAt = new Date().toISOString();
         lastRemoteError = undefined;
+        stopRecoveryTimer();
         writeLocalDiskSnapshot(cachedState);
         console.log(`[VINOTH BOOKS] Loaded persisted store from ${remoteBackend}.`);
-        return;
+        return { ready: true };
       }
 
-      // Remote store is truly empty (first run): migrate existing local disk data or initialize defaults once
-      const initial = getStore();
+      // Remote store is confirmed empty (HTTP 200, 0 rows): initialize once safely
+      const initial = loadLocalOrInitialStateWithoutSaving();
       const serialized = JSON.stringify(initial);
-      await writeRemoteSnapshot(serialized);
+      await writeRemoteSnapshot(serialized, { maxAttempts: 3, baseDelayMs: 400 });
+      cachedState = initial;
       remoteHydrated = true;
+      remoteWriteDisabled = false;
+      startupHydrationFailed = false;
       lastRemoteSyncAt = new Date().toISOString();
       lastRemoteError = undefined;
+      stopRecoveryTimer();
+      writeLocalDiskSnapshot(cachedState);
       console.log(`[VINOTH BOOKS] Initialized ${remoteBackend} store snapshot.`);
-      return;
+      return { ready: true };
     } catch (err) {
       lastRemoteError = err instanceof Error ? err.message : String(err);
-      // CRITICAL: Never overwrite potentially existing remote data with seed defaults on a transient read failure!
+      // CRITICAL: Never overwrite potentially existing remote data or serve fake seed defaults
       remoteWriteDisabled = true;
+      startupHydrationFailed = true;
+      remoteHydrated = false;
+      cachedState = null;
       console.error(
-        `[VINOTH BOOKS] Failed to read ${remoteBackend} on startup. Remote overwrites paused to protect existing data:`,
+        `[VINOTH BOOKS] Failed to hydrate ${remoteBackend} on startup. Service paused (HTTP 503) to protect persisted data:`,
         lastRemoteError
       );
+      scheduleStartupRecovery();
+      return { ready: false, error: lastRemoteError };
     }
   }
 
@@ -324,6 +428,22 @@ export async function initStorePersistence(): Promise<void> {
       '[VINOTH BOOKS] Running on Render without DATA_DIR persistent disk or remote database (FIREBASE_SERVICE_ACCOUNT_JSON / SUPABASE_SERVICE_ROLE_KEY). Container restarts will reset local JSON storage.'
     );
   }
+  return { ready: true };
+}
+
+export function isStoreReady(): boolean {
+  const remoteBackend = detectConfiguredRemoteBackend();
+  if (remoteBackend) {
+    return remoteHydrated && !remoteWriteDisabled && !startupHydrationFailed && cachedState !== null;
+  }
+  return true;
+}
+
+export function getPersistenceUnavailableReason(): string {
+  return (
+    lastRemoteError ||
+    'Persistent remote database could not be hydrated on startup. Requests are paused to prevent data loss.'
+  );
 }
 
 export function getPersistenceStatus(): PersistenceStatus {
@@ -332,10 +452,12 @@ export function getPersistenceStatus(): PersistenceStatus {
   if (remoteBackend) {
     return {
       backend: remoteBackend,
-      durable: !remoteWriteDisabled,
+      durable: !remoteWriteDisabled && !startupHydrationFailed && remoteHydrated,
       dataDir: DATA_DIR,
       renderDetected,
       hydratedFromRemote: remoteHydrated,
+      startupFailed: startupHydrationFailed,
+      pendingWrites: pendingRemoteWrites,
       lastSyncedAt: lastRemoteSyncAt,
       lastError: lastRemoteError,
     };
@@ -347,6 +469,8 @@ export function getPersistenceStatus(): PersistenceStatus {
       dataDir: DATA_DIR,
       renderDetected,
       hydratedFromRemote: false,
+      startupFailed: false,
+      pendingWrites: 0,
       lastSyncedAt: lastRemoteSyncAt,
       lastError: lastRemoteError,
     };
@@ -357,12 +481,17 @@ export function getPersistenceStatus(): PersistenceStatus {
     dataDir: DATA_DIR,
     renderDetected,
     hydratedFromRemote: false,
+    startupFailed: false,
+    pendingWrites: 0,
     lastSyncedAt: lastRemoteSyncAt,
     lastError: lastRemoteError,
   };
 }
 
 export function getStore(): StoreSchema {
+  if (startupHydrationFailed || (detectConfiguredRemoteBackend() && !remoteHydrated)) {
+    throw new PersistenceError(getPersistenceUnavailableReason(), { statusCode: 503 });
+  }
   if (cachedState) return cachedState;
   ensureDirs();
   if (fs.existsSync(DB_PATH)) {
@@ -382,7 +511,7 @@ export function getStore(): StoreSchema {
       if (cachedState.sessionSecret) {
         setFallbackSessionSecret(cachedState.sessionSecret);
       }
-      saveStore();
+      writeLocalDiskSnapshot(cachedState);
       return cachedState;
     }
   }
@@ -390,18 +519,66 @@ export function getStore(): StoreSchema {
   if (cachedState.sessionSecret) {
     setFallbackSessionSecret(cachedState.sessionSecret);
   }
-  saveStore();
+  writeLocalDiskSnapshot(cachedState);
   return cachedState;
+}
+
+export async function persistStore(): Promise<void> {
+  const remoteBackend = detectConfiguredRemoteBackend();
+  if (startupHydrationFailed || (remoteBackend && (remoteWriteDisabled || !remoteHydrated))) {
+    throw new PersistenceError(getPersistenceUnavailableReason(), { statusCode: 503 });
+  }
+  if (!cachedState) {
+    throw new PersistenceError('Store is not initialized.', { statusCode: 503 });
+  }
+
+  const serialized = JSON.stringify(cachedState);
+  if (remoteBackend) {
+    await enqueueRemoteSync(serialized);
+  }
+  writeLocalDiskSnapshot(cachedState);
 }
 
 export function saveStore(): void {
   if (!cachedState) return;
+  const remoteBackend = detectConfiguredRemoteBackend();
+  if (remoteBackend && (remoteWriteDisabled || startupHydrationFailed)) {
+    return;
+  }
   writeLocalDiskSnapshot(cachedState);
-  enqueueRemoteSync(JSON.stringify(cachedState));
+  if (remoteBackend) {
+    void enqueueRemoteSync(JSON.stringify(cachedState)).catch(() => undefined);
+  }
 }
 
 export async function flushStore(): Promise<void> {
-  await remoteWriteQueue;
+  await lastEnqueuedWrite;
+}
+
+export async function shutdownStore(timeoutMs = 10_000): Promise<void> {
+  isShuttingDown = true;
+  stopRecoveryTimer();
+  if (pendingRemoteWrites === 0) return;
+
+  console.log(
+    `[VINOTH BOOKS] Draining ${pendingRemoteWrites} pending remote persistence write(s) before shutdown...`
+  );
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      remoteWriteQueue,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          console.error(
+            `[VINOTH BOOKS] Timed out after ${timeoutMs}ms waiting for pending remote writes (${pendingRemoteWrites} remaining).`
+          );
+          resolve();
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 export function toPublicUser(user: StoredUser, includeInternalNotes = false): PublicUser {
@@ -433,16 +610,19 @@ export function toPublicUser(user: StoredUser, includeInternalNotes = false): Pu
   };
 }
 
-export function appendAuditLog(entry: {
-  actorId: string;
-  actorEmail: string;
-  actorRole: UserRole;
-  action: string;
-  targetType: string;
-  targetId: string;
-  summary: string;
-  metadata?: Record<string, string | number | boolean | null>;
-}): AuditLogEntry {
+export function appendAuditLog(
+  entry: {
+    actorId: string;
+    actorEmail: string;
+    actorRole: UserRole;
+    action: string;
+    targetType: string;
+    targetId: string;
+    summary: string;
+    metadata?: Record<string, string | number | boolean | null>;
+  },
+  options?: { skipSave?: boolean }
+): AuditLogEntry {
   const store = getStore();
   const record: AuditLogEntry = {
     id: generateId('log'),
@@ -453,7 +633,9 @@ export function appendAuditLog(entry: {
   if (store.auditLogs.length > 2000) {
     store.auditLogs = store.auditLogs.slice(0, 2000);
   }
-  saveStore();
+  if (!options?.skipSave) {
+    saveStore();
+  }
   return record;
 }
 

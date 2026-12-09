@@ -6,6 +6,7 @@ import { CinematicBackground } from './components/background/CinematicBackground
 import { CustomCursor } from './components/ui/CustomCursor';
 import { ToastStack } from './components/ui/ToastStack';
 import { OfflineNotice } from './components/pwa/OfflineNotice';
+import { BrandIntro } from './components/intro/BrandIntro';
 import { Navbar } from './components/navigation/Navbar';
 import { Footer } from './components/navigation/Footer';
 import { SearchOverlay } from './components/navigation/SearchOverlay';
@@ -141,6 +142,7 @@ function AppShell() {
       )}
       <ToastStack />
       <OfflineNotice />
+      <BrandIntro currentView={view} />
     </div>
   );
 }

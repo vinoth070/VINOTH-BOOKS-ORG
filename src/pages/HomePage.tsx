@@ -21,15 +21,22 @@ export function HomePage() {
 
   const [selectedCategoryId, setSelectedCategoryId] = useState('all');
 
+  const safeBooks = useMemo(() => (Array.isArray(books) ? books : []), [books]);
+  const safeCategories = useMemo(() => (Array.isArray(categories) ? categories : []), [categories]);
+  const safeAnnouncements = useMemo(
+    () => (Array.isArray(announcements) ? announcements : []),
+    [announcements]
+  );
+
   const shelfBooks = useMemo(() => {
-    if (selectedCategoryId === 'all') return books;
-    return books.filter((b) => b.categoryId === selectedCategoryId);
-  }, [books, selectedCategoryId]);
+    if (selectedCategoryId === 'all') return safeBooks;
+    return safeBooks.filter((b) => b.categoryId === selectedCategoryId);
+  }, [safeBooks, selectedCategoryId]);
 
   const featuredBooks = useMemo(() => {
-    const curated = books.filter((b) => b.featured);
-    return (curated.length >= 3 ? curated : books).slice(0, 6);
-  }, [books]);
+    const curated = safeBooks.filter((b) => b.featured);
+    return (curated.length >= 3 ? curated : safeBooks).slice(0, 6);
+  }, [safeBooks]);
 
   return (
     <main className="relative z-10">
@@ -67,7 +74,7 @@ export function HomePage() {
         /* Core Interactive 3D Bookshelf */
         <Bookshelf3D
           books={shelfBooks}
-          categories={categories}
+          categories={safeCategories}
           selectedCategoryId={selectedCategoryId}
           onSelectCategory={setSelectedCategoryId}
           onOpenBook={openBookDetail}
@@ -79,14 +86,14 @@ export function HomePage() {
       )}
 
       {/* Active Editorial Announcement Strip (if configured) */}
-      {announcements.length > 0 && (
+      {safeAnnouncements.length > 0 && (
         <section className="mx-auto mt-16 max-w-6xl px-4 sm:px-8">
           <div className="flex flex-col items-start justify-between gap-4 border-y border-[var(--border)] py-5 sm:flex-row sm:items-center">
             <div>
               <p className="text-[11px] font-semibold tracking-[0.16em] text-[var(--accent)] uppercase">
-                {announcements[0].title}
+                {safeAnnouncements[0].title}
               </p>
-              <p className="mt-1 text-sm text-[var(--text)]">{announcements[0].message}</p>
+              <p className="mt-1 text-sm text-[var(--text)]">{safeAnnouncements[0].message}</p>
             </div>
             <button
               type="button"
@@ -119,7 +126,7 @@ export function HomePage() {
               data-cursor="button"
               className="text-xs font-semibold tracking-[0.14em] text-[var(--text-strong)] uppercase underline decoration-[var(--border-strong)] underline-offset-4 hover:text-[var(--accent)]"
             >
-              View All {books.length} Editions
+              View All {safeBooks.length} Editions
             </button>
           </div>
 

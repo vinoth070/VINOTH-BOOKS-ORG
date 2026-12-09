@@ -64,7 +64,8 @@ export async function apiRequest<T>(
   });
 
   const contentType = res.headers.get('content-type') || '';
-  const data = contentType.includes('application/json')
+  const isJson = contentType.includes('application/json');
+  const data = isJson
     ? ((await res.json()) as Record<string, unknown>)
     : ({ message: await res.text() } as Record<string, unknown>);
 
@@ -72,6 +73,13 @@ export async function apiRequest<T>(
     throw new ApiError(
       String(data.error || data.message || `Request failed (${res.status})`),
       res.status,
+      data
+    );
+  }
+  if (!isJson && (url.startsWith('/api/') || url.includes('/api/'))) {
+    throw new ApiError(
+      'Service temporarily returned an unexpected response. Please retry shortly.',
+      res.status || 502,
       data
     );
   }

@@ -226,17 +226,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     try {
       setStoreError(null);
       const data = await apiRequest<{
-        books: Book[];
-        categories: Category[];
-        homepage: HomepageContent;
-        announcements: Announcement[];
-        settings: SiteSettings;
+        books?: Book[];
+        categories?: Category[];
+        homepage?: HomepageContent;
+        announcements?: Announcement[];
+        settings?: SiteSettings;
       }>('/api/public/bootstrap');
+      if (!data || !Array.isArray(data.books)) {
+        throw new Error('Storefront catalog is temporarily unavailable. Please retry.');
+      }
       setBooks(data.books);
-      setCategories(data.categories);
-      setHomepage(data.homepage);
-      setAnnouncements(data.announcements);
-      setSettings(data.settings);
+      setCategories(Array.isArray(data.categories) ? data.categories : []);
+      setHomepage(data.homepage ?? null);
+      setAnnouncements(Array.isArray(data.announcements) ? data.announcements : []);
+      setSettings(data.settings ?? null);
     } catch (err) {
       setStoreError(err instanceof Error ? err.message : 'Unable to load storefront catalog.');
     } finally {
@@ -256,26 +259,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const refreshCustomerData = useCallback(async () => {
     try {
       const data = await apiRequest<{
-        library: LibraryBookRecord[];
-        ownedBookIds: string[];
-        orders: Order[];
-        payments: PaymentRecord[];
-        wishlist: Book[];
-        wishlistIds: string[];
+        library?: LibraryBookRecord[];
+        ownedBookIds?: string[];
+        orders?: Order[];
+        payments?: PaymentRecord[];
+        wishlist?: Book[];
+        wishlistIds?: string[];
         favorites?: Book[];
         favoriteIds?: string[];
         readingProgress?: ReadingProgressRecord[];
       }>('/api/customer/dashboard');
-      setLibrary(data.library);
-      setOwnedBookIds(data.ownedBookIds);
-      setOrders(data.orders);
-      setPayments(data.payments);
-      setWishlist(data.wishlist);
-      setWishlistIds(data.wishlistIds);
-      setFavorites(data.favorites || []);
-      setFavoriteIds(data.favoriteIds || []);
+      setLibrary(Array.isArray(data.library) ? data.library : []);
+      setOwnedBookIds(Array.isArray(data.ownedBookIds) ? data.ownedBookIds : []);
+      setOrders(Array.isArray(data.orders) ? data.orders : []);
+      setPayments(Array.isArray(data.payments) ? data.payments : []);
+      setWishlist(Array.isArray(data.wishlist) ? data.wishlist : []);
+      setWishlistIds(Array.isArray(data.wishlistIds) ? data.wishlistIds : []);
+      setFavorites(Array.isArray(data.favorites) ? data.favorites : []);
+      setFavoriteIds(Array.isArray(data.favoriteIds) ? data.favoriteIds : []);
       const progressMap: Record<string, ReadingProgressRecord> = {};
-      for (const rec of data.readingProgress || []) {
+      for (const rec of Array.isArray(data.readingProgress) ? data.readingProgress : []) {
         progressMap[rec.bookId] = rec;
       }
       setReadingProgress(progressMap);

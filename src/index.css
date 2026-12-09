@@ -447,3 +447,311 @@
 ::-webkit-scrollbar-thumb:hover {
   background: var(--muted);
 }
+
+/* =========================================================
+   CINEMATIC BRAND INTRO OVERLAY (ISOLATED PRESENTATION LAYER)
+   ========================================================= */
+.vinoth-intro-stage {
+  background:
+    radial-gradient(ellipse 68% 58% at 50% 46%, #130f0a 0%, #080706 54%, #030303 100%);
+  opacity: 1;
+  transition: opacity 820ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: opacity;
+}
+
+.vinoth-intro-stage--exit {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.vinoth-intro-stage--skip {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 150ms ease-out;
+}
+
+.vinoth-intro-ambient {
+  background:
+    radial-gradient(
+      ellipse 44% 38% at 50% 45%,
+      rgba(222, 174, 84, 0.22) 0%,
+      rgba(168, 114, 34, 0.09) 42%,
+      transparent 72%
+    );
+  opacity: 0.14;
+  transform: scale(0.84);
+  transition:
+    opacity 950ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 1200ms cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: transform, opacity;
+}
+
+.vinoth-intro-ambient--lit {
+  opacity: 0.92;
+  transform: scale(1);
+}
+
+.vinoth-intro-ambient--expand {
+  opacity: 1;
+  transform: scale(1.65);
+  transition:
+    opacity 750ms ease-out,
+    transform 880ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.vinoth-intro-portal {
+  width: min(56vw, 420px);
+  height: min(56vw, 420px);
+  border-radius: 9999px;
+  background: radial-gradient(
+    circle at center,
+    rgba(255, 240, 194, 0.24) 0%,
+    rgba(218, 168, 72, 0.12) 38%,
+    rgba(166, 114, 34, 0.03) 64%,
+    transparent 76%
+  );
+  opacity: 0;
+  transform: scale(0.35);
+  transition:
+    transform 900ms cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 850ms ease-out;
+  will-change: transform, opacity;
+}
+
+.vinoth-intro-portal--open {
+  opacity: 0.95;
+  transform: scale(3.1);
+}
+
+.vinoth-intro-composition {
+  transform: scale(1) translate3d(0, 0, 0);
+  opacity: 1;
+  transition:
+    transform 880ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 760ms ease-out;
+  will-change: transform, opacity;
+}
+
+.vinoth-intro-composition--forward {
+  transform: scale(1.075) translate3d(0, -4px, 0);
+  opacity: 0;
+}
+
+.vinoth-intro-logo-wrap {
+  opacity: 0;
+  transform: translate3d(0, 14px, 0) scale(0.94);
+  transition:
+    opacity 760ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 860ms cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: transform, opacity;
+}
+
+.vinoth-intro-logo-wrap--visible {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  animation: vinoth-intro-logo-float 3.4s ease-in-out 0.75s 1 both;
+}
+
+.vinoth-intro-logo-halo {
+  background: radial-gradient(
+    circle at center,
+    rgba(232, 188, 98, 0.32) 0%,
+    rgba(182, 126, 38, 0.12) 45%,
+    transparent 72%
+  );
+  opacity: 0;
+  transform: scale(0.76);
+  transition:
+    opacity 900ms ease-out 180ms,
+    transform 1000ms cubic-bezier(0.16, 1, 0.3, 1) 180ms;
+}
+
+.vinoth-intro-logo-halo--active {
+  opacity: 1;
+  transform: scale(1.04);
+}
+
+.vinoth-intro-logo-frame {
+  -webkit-mask-image: radial-gradient(
+    circle at center,
+    #000 64%,
+    rgba(0, 0, 0, 0.9) 75%,
+    transparent 88%
+  );
+  mask-image: radial-gradient(
+    circle at center,
+    #000 64%,
+    rgba(0, 0, 0, 0.9) 75%,
+    transparent 88%
+  );
+}
+
+.vinoth-intro-logo-img {
+  filter: drop-shadow(0 12px 26px rgba(0, 0, 0, 0.78))
+    drop-shadow(0 0 18px rgba(218, 170, 74, 0.24));
+}
+
+.vinoth-intro-logo-sweep {
+  background: linear-gradient(
+    112deg,
+    transparent 26%,
+    rgba(255, 244, 204, 0.38) 49%,
+    rgba(232, 186, 94, 0.16) 56%,
+    transparent 72%
+  );
+  transform: translate3d(-125%, 0, 0) skewX(-18deg);
+  animation: vinoth-intro-sweep-pass 760ms cubic-bezier(0.22, 1, 0.36, 1) 420ms 1 forwards;
+  will-change: transform;
+}
+
+.vinoth-intro-rule {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(232, 190, 102, 0.78) 50%,
+    transparent 100%
+  );
+  opacity: 0;
+  transform: scaleX(0.2);
+  transition:
+    opacity 620ms ease-out,
+    transform 760ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.vinoth-intro-rule--visible {
+  opacity: 0.88;
+  transform: scaleX(1);
+}
+
+.vinoth-intro-title-wrap {
+  opacity: 0;
+  transform: translate3d(0, 8px, 0);
+  clip-path: inset(0 100% 0 0);
+  transition:
+    opacity 540ms ease-out,
+    transform 820ms cubic-bezier(0.16, 1, 0.3, 1),
+    clip-path 1050ms cubic-bezier(0.25, 0.85, 0.25, 1);
+  will-change: clip-path, transform, opacity;
+}
+
+.vinoth-intro-title-wrap--visible {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  clip-path: inset(0 0% 0 0);
+}
+
+.vinoth-intro-title-depth,
+.vinoth-intro-title-foil {
+  font-family: "Great Vibes", "Newsreader", Georgia, "Times New Roman", serif;
+  font-weight: 400;
+  font-size: clamp(2.55rem, 9.2vw, 5.45rem);
+  line-height: 1.28;
+  letter-spacing: 0.02em;
+  padding: 0.12em 0.38em;
+  white-space: nowrap;
+}
+
+@media (max-width: 375px) {
+  .vinoth-intro-title-depth,
+  .vinoth-intro-title-foil {
+    font-size: clamp(2.15rem, 11vw, 2.55rem);
+    padding: 0.12em 0.26em;
+  }
+}
+
+.vinoth-intro-title-depth {
+  color: transparent;
+  text-shadow:
+    0 1px 0 rgba(182, 132, 46, 0.92),
+    0 2px 0 rgba(126, 84, 21, 0.88),
+    0 3px 0 rgba(78, 48, 10, 0.86),
+    0 10px 22px rgba(0, 0, 0, 0.86),
+    0 0 26px rgba(226, 178, 86, 0.28);
+}
+
+.vinoth-intro-title-foil {
+  position: absolute;
+  inset: 0;
+  background-image: linear-gradient(
+    108deg,
+    #9f7021 0%,
+    #d5a449 20%,
+    #fff4ca 38%,
+    #f0c874 52%,
+    #b78228 68%,
+    #fff0bc 84%,
+    #8f6019 100%
+  );
+  background-size: 220% 100%;
+  background-position: 100% 50%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 0 8px rgba(236, 192, 98, 0.22));
+}
+
+.vinoth-intro-title-foil--sheen {
+  animation: vinoth-intro-gold-sheen 1550ms cubic-bezier(0.22, 1, 0.36, 1) 280ms 1 forwards;
+}
+
+.vinoth-intro-particle {
+  background: radial-gradient(
+    circle at center,
+    #fff4cd 0%,
+    #ddb05a 55%,
+    rgba(214, 162, 66, 0) 100%
+  );
+  opacity: 0;
+  animation-name: vinoth-intro-particle-drift;
+  animation-timing-function: ease-in-out;
+  animation-iteration-count: 1;
+  animation-fill-mode: both;
+  will-change: transform, opacity;
+}
+
+@keyframes vinoth-intro-sweep-pass {
+  0% {
+    transform: translate3d(-125%, 0, 0) skewX(-18deg);
+  }
+  100% {
+    transform: translate3d(135%, 0, 0) skewX(-18deg);
+  }
+}
+
+@keyframes vinoth-intro-logo-float {
+  0% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(0, -4px, 0) scale(1.012);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes vinoth-intro-gold-sheen {
+  0% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 12% 50%;
+  }
+}
+
+@keyframes vinoth-intro-particle-drift {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 12px, 0) scale(0.7);
+  }
+  28% {
+    opacity: 0.72;
+  }
+  75% {
+    opacity: 0.42;
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(6px, -30px, 0) scale(1.05);
+  }
+}

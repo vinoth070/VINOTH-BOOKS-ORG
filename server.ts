@@ -18,6 +18,7 @@ import type {
 } from './src/types/index.js';
 import {
   PROTECTED_EBOOKS_DIR,
+  PersistenceError,
   STORAGE_QUOTA_BYTES,
   UPLOADS_PROTECTED_DIR,
   UPLOADS_PUBLIC_DIR,
@@ -25,12 +26,13 @@ import {
   computeAnalytics,
   computeStorageUsage,
   enrichBook,
-  flushStore,
   getPersistenceStatus,
   getRazorpayConfigStatus,
   getStore,
   initStorePersistence,
-  saveStore,
+  isStoreReady,
+  persistStore,
+  shutdownStore,
   toPublicUser,
   type StoredUser,
 } from './server/db/store.js';
@@ -165,6 +167,9 @@ function clearSessionCookie(req: Request, res: Response): void {
 }
 
 function attachUser(req: AuthRequest, _res: Response, next: NextFunction) {
+  if (!isStoreReady()) {
+    return next();
+  }
   const bearer = extractBearer(req);
   const cookieToken = !bearer ? extractSessionCookie(req) : null;
   const token = bearer || cookieToken;
@@ -372,6 +377,7 @@ const upload = multer({
 });
 
 function recordUploadFailure(fileName: string, reason: string) {
+  if (!isStoreReady()) return;
   const store = getStore();
   store.uploadFailures.unshift({
     id: generateId('upfail'),
@@ -382,7 +388,26 @@ function recordUploadFailure(fileName: string, reason: string) {
   if (store.uploadFailures.length > 50) {
     store.uploadFailures = store.uploadFailures.slice(0, 50);
   }
-  saveStore();
+  void persistStore().catch((err) => {
+    console.error('[VINOTH BOOKS] Failed persisting upload failure log:', err instanceof Error ? err.message : err);
+  });
+}
+
+async function persistOrFail(res: Response, actionLabel = 'save changes'): Promise<boolean> {
+  try {
+    await persistStore();
+    return true;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error(`[VINOTH BOOKS] Durable persistence failed while trying to ${actionLabel}:`, msg);
+    if (!res.headersSent) {
+      res.status(503).json({
+        error: `Unable to ${actionLabel} because persistent database storage is currently unavailable. Please retry shortly.`,
+        code: 'PERSISTENCE_UNAVAILABLE',
+      });
+    }
+    return false;
+  }
 }
 
 // =========================================================================
@@ -574,8 +599,6 @@ function fulfillOrderAtomically(
       book.updatedAt = now;
     }
   }
-
-  saveStore();
 }
 
 function recordMembershipTransition(
@@ -634,16 +657,19 @@ function recordMembershipTransition(
       createdAt: now,
     });
 
-    appendAuditLog({
-      actorId: actor.id,
-      actorEmail: actor.email,
-      actorRole: actor.role,
-      action: `creator_membership.${toStatus}`,
-      targetType: 'member',
-      targetId: user.id,
-      summary: `Updated Book Creator Membership for ${user.email}: ${fromCreator} -> ${toStatus}`,
-      metadata: { fromStatus: fromCreator, toStatus },
-    });
+    appendAuditLog(
+      {
+        actorId: actor.id,
+        actorEmail: actor.email,
+        actorRole: actor.role,
+        action: `creator_membership.${toStatus}`,
+        targetType: 'member',
+        targetId: user.id,
+        summary: `Updated Book Creator Membership for ${user.email}: ${fromCreator} -> ${toStatus}`,
+        metadata: { fromStatus: fromCreator, toStatus },
+      },
+      { skipSave: true }
+    );
     return;
   }
 
@@ -682,16 +708,19 @@ function recordMembershipTransition(
     createdAt: now,
   });
 
-  appendAuditLog({
-    actorId: actor.id,
-    actorEmail: actor.email,
-    actorRole: actor.role,
-    action: `membership.${toStatus}`,
-    targetType: 'member',
-    targetId: user.id,
-    summary: `Updated membership for ${user.email}: ${fromStatus} -> ${toStatus}`,
-    metadata: { fromStatus, toStatus },
-  });
+  appendAuditLog(
+    {
+      actorId: actor.id,
+      actorEmail: actor.email,
+      actorRole: actor.role,
+      action: `membership.${toStatus}`,
+      targetType: 'member',
+      targetId: user.id,
+      summary: `Updated membership for ${user.email}: ${fromStatus} -> ${toStatus}`,
+      metadata: { fromStatus, toStatus },
+    },
+    { skipSave: true }
+  );
 }
 
 function getFirebaseApiKey(): string | null {
@@ -781,20 +810,35 @@ async function startServer() {
   // Public uploaded assets (covers, spines, previews, sample PDFs, avatars — NEVER protected ebooks)
   app.use('/uploads/public', express.static(UPLOADS_PUBLIC_DIR, { maxAge: '7d' }));
 
-  app.use(attachUser);
-  app.use('/api', enforceCookieCsrf);
-
   app.get('/api/health', (_req, res) => {
-    res.json({
-      ok: true,
-      persistence: getPersistenceStatus(),
+    const persistence = getPersistenceStatus();
+    const healthy = !persistence.startupFailed;
+    res.status(healthy ? 200 : 503).json({
+      ok: healthy,
+      persistence,
     });
   });
+
+  // Gate all non-health API traffic if configured remote database hydration failed on startup
+  app.use('/api', (req, res, next) => {
+    if (req.path === '/health') return next();
+    if (!isStoreReady()) {
+      return res.status(503).json({
+        error: 'Database is currently unavailable. Service is paused to protect persisted data.',
+        code: 'PERSISTENCE_UNAVAILABLE',
+        persistence: getPersistenceStatus(),
+      });
+    }
+    return next();
+  });
+
+  app.use(attachUser);
+  app.use('/api', enforceCookieCsrf);
 
   // =========================================================================
   // RAZORPAY WEBHOOK ENDPOINT (Raw body HMAC-SHA256 + Idempotency)
   // =========================================================================
-  app.post('/api/webhooks/razorpay', (req: Request & { rawBody?: Buffer }, res: Response) => {
+  app.post('/api/webhooks/razorpay', async (req: Request & { rawBody?: Buffer }, res: Response) => {
     const store = getStore();
     const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET?.trim() || '';
     const sigHeader = req.headers['x-razorpay-signature'] as string | undefined;
@@ -851,7 +895,9 @@ async function startServer() {
         summary: 'Rejected webhook with invalid X-Razorpay-Signature.',
         createdAt: new Date().toISOString(),
       });
-      saveStore();
+      await persistStore().catch((err) => {
+        console.error('[VINOTH BOOKS] Failed persisting rejected webhook log:', err instanceof Error ? err.message : err);
+      });
       return res.status(400).json({ error: 'Invalid webhook signature.' });
     }
 
@@ -871,7 +917,7 @@ async function startServer() {
         summary: `Duplicate webhook event ${eventType} safely ignored.`,
         createdAt: new Date().toISOString(),
       });
-      saveStore();
+      if (!(await persistOrFail(res, 'record duplicate Razorpay webhook'))) return;
       return res.json({ received: true, duplicate: true });
     }
 
@@ -929,7 +975,7 @@ async function startServer() {
     if (store.webhookEvents.length > 200) {
       store.webhookEvents = store.webhookEvents.slice(0, 200);
     }
-    saveStore();
+    if (!(await persistOrFail(res, 'process Razorpay webhook'))) return;
     return res.json({ received: true });
   });
 
@@ -949,7 +995,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/auth/owner-claim', rateLimit(10, 60_000), (req: Request, res: Response) => {
+  app.post('/api/auth/owner-claim', rateLimit(10, 60_000), async (req: Request, res: Response) => {
     const store = getStore();
     const schema = z.object({
       name: z.string().trim().min(2).max(100),
@@ -1009,24 +1055,26 @@ async function startServer() {
     }
 
     store.ownerClaimed = true;
-    saveStore();
-
-    appendAuditLog({
-      actorId: owner.id,
-      actorEmail: owner.email,
-      actorRole: owner.role,
-      action: 'owner.claimed',
-      targetType: 'user',
-      targetId: owner.id,
-      summary: `Owner credentials initialized for ${owner.email}`,
-    });
+    appendAuditLog(
+      {
+        actorId: owner.id,
+        actorEmail: owner.email,
+        actorRole: owner.role,
+        action: 'owner.claimed',
+        targetType: 'user',
+        targetId: owner.id,
+        summary: `Owner credentials initialized for ${owner.email}`,
+      },
+      { skipSave: true }
+    );
+    if (!(await persistOrFail(res, 'save owner credentials'))) return;
 
     const token = signToken({ uid: owner.id, email: owner.email, role: owner.role });
     setSessionCookie(req, res, token);
     return res.status(201).json({ token, user: toPublicUser(owner, true) });
   });
 
-  app.post('/api/auth/register', rateLimit(15, 60_000), (req: Request, res: Response) => {
+  app.post('/api/auth/register', rateLimit(15, 60_000), async (req: Request, res: Response) => {
     const store = getStore();
     if (!store.settings.membership.registrationsOpen) {
       return res.status(403).json({
@@ -1073,7 +1121,7 @@ async function startServer() {
     };
     store.users.push(user);
 
-    saveStore();
+    if (!(await persistOrFail(res, 'create your account'))) return;
 
     const token = signToken({ uid: user.id, email: user.email, role: user.role });
     setSessionCookie(req, res, token);
@@ -1086,7 +1134,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/auth/login', rateLimit(20, 60_000), (req: Request, res: Response) => {
+  app.post('/api/auth/login', rateLimit(20, 60_000), async (req: Request, res: Response) => {
     const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: 'Please enter a valid email and password.' });
@@ -1113,7 +1161,7 @@ async function startServer() {
     }
 
     user.lastActiveAt = new Date().toISOString();
-    saveStore();
+    if (!(await persistOrFail(res, 'complete sign-in'))) return;
 
     const token = signToken({ uid: user.id, email: user.email, role: user.role });
     setSessionCookie(req, res, token);
@@ -1148,7 +1196,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/auth/accept-invite', rateLimit(15, 60_000), (req: Request, res: Response) => {
+  app.post('/api/auth/accept-invite', rateLimit(15, 60_000), async (req: Request, res: Response) => {
     const schema = z.object({
       token: z.string().min(10),
       password: z.string().min(8).max(128),
@@ -1176,7 +1224,7 @@ async function startServer() {
       user.emailVerified = true;
     }
     user.lastActiveAt = new Date().toISOString();
-    saveStore();
+    if (!(await persistOrFail(res, 'complete invitation setup'))) return;
 
     const authToken = signToken({ uid: user.id, email: user.email, role: user.role });
     setSessionCookie(req, res, authToken);
@@ -1255,8 +1303,7 @@ async function startServer() {
       user.lastActiveAt = now;
     }
 
-    saveStore();
-    await flushStore();
+    if (!(await persistOrFail(res, 'complete Google sign-in'))) return;
 
     const token = signToken({ uid: user.id, email: user.email, role: user.role });
     setSessionCookie(req, res, token);
@@ -1267,7 +1314,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/auth/verify-email', requireAuth, (req: AuthRequest, res: Response) => {
+  app.post('/api/auth/verify-email', requireAuth, async (req: AuthRequest, res: Response) => {
     const code = String(req.body?.code || '').trim();
     const user = req.authUser!;
     if (user.emailVerified) {
@@ -1281,11 +1328,11 @@ async function startServer() {
     user.emailVerificationCode = undefined;
     const reqEntry = store.membershipRequests.find((r) => r.userId === user.id);
     if (reqEntry) reqEntry.emailVerified = true;
-    saveStore();
+    if (!(await persistOrFail(res, 'verify email'))) return;
     return res.json({ user: toPublicUser(user, ADMIN_ROLES.includes(user.role)), message: 'Email verified successfully.' });
   });
 
-  app.post('/api/auth/forgot-password', rateLimit(10, 60_000), (req: Request, res: Response) => {
+  app.post('/api/auth/forgot-password', rateLimit(10, 60_000), async (req: Request, res: Response) => {
     const email = String(req.body?.email || '').trim().toLowerCase();
     const store = getStore();
     const user = store.users.find((u) => u.email === email);
@@ -1294,7 +1341,7 @@ async function startServer() {
       const code = generateVerificationCode();
       user.resetCode = code;
       user.resetCodeExpiresAt = new Date(Date.now() + 15 * 60_000).toISOString();
-      saveStore();
+      if (!(await persistOrFail(res, 'issue password reset code'))) return;
       previewResetCode = code;
     }
     return res.json({
@@ -1303,7 +1350,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/auth/reset-password', rateLimit(10, 60_000), (req: Request, res: Response) => {
+  app.post('/api/auth/reset-password', rateLimit(10, 60_000), async (req: Request, res: Response) => {
     const schema = z.object({
       email: z.string().trim().email(),
       code: z.string().trim().min(6).max(6),
@@ -1328,7 +1375,7 @@ async function startServer() {
     user.resetCode = undefined;
     user.resetCodeExpiresAt = undefined;
     user.passwordSetupPending = false;
-    saveStore();
+    if (!(await persistOrFail(res, 'reset password'))) return;
     return res.json({ message: 'Password updated successfully. You may now sign in.' });
   });
 
@@ -1339,7 +1386,7 @@ async function startServer() {
     return res.json({ user: toPublicUser(req.authUser, ADMIN_ROLES.includes(req.authUser.role)) });
   });
 
-  app.patch('/api/auth/profile', requireAuth, (req: AuthRequest, res: Response) => {
+  app.patch('/api/auth/profile', requireAuth, async (req: AuthRequest, res: Response) => {
     const schema = z.object({
       name: z.string().trim().min(2).max(100).optional(),
       phone: z.string().trim().max(24).optional(),
@@ -1359,11 +1406,11 @@ async function startServer() {
       user.avatarUrl = parsed.data.avatarUrl;
     }
     user.lastActiveAt = new Date().toISOString();
-    saveStore();
+    if (!(await persistOrFail(res, 'update profile'))) return;
     return res.json({ user: toPublicUser(user, ADMIN_ROLES.includes(user.role)) });
   });
 
-  app.post('/api/auth/change-password', requireAuth, (req: AuthRequest, res: Response) => {
+  app.post('/api/auth/change-password', requireAuth, async (req: AuthRequest, res: Response) => {
     const schema = z.object({
       currentPassword: z.string().min(1),
       newPassword: z.string().min(8).max(128),
@@ -1377,7 +1424,7 @@ async function startServer() {
       return res.status(400).json({ error: 'Current password is incorrect.' });
     }
     user.passwordHash = hashPassword(parsed.data.newPassword);
-    saveStore();
+    if (!(await persistOrFail(res, 'change password'))) return;
     return res.json({ message: 'Password changed successfully.' });
   });
 
@@ -1549,7 +1596,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/customer/wishlist/:bookId', requireAuth, (req: AuthRequest, res: Response) => {
+  app.post('/api/customer/wishlist/:bookId', requireAuth, async (req: AuthRequest, res: Response) => {
     const store = getStore();
     const uid = req.authUser!.id;
     const bookId = req.params.bookId;
@@ -1559,20 +1606,20 @@ async function startServer() {
     const exists = store.wishlists.some((w) => w.userId === uid && w.bookId === bookId);
     if (!exists) {
       store.wishlists.unshift({ userId: uid, bookId, createdAt: new Date().toISOString() });
-      saveStore();
+      if (!(await persistOrFail(res, 'save wishlist'))) return;
     }
     return res.json({ ok: true, bookId });
   });
 
-  app.delete('/api/customer/wishlist/:bookId', requireAuth, (req: AuthRequest, res: Response) => {
+  app.delete('/api/customer/wishlist/:bookId', requireAuth, async (req: AuthRequest, res: Response) => {
     const store = getStore();
     const uid = req.authUser!.id;
     store.wishlists = store.wishlists.filter((w) => !(w.userId === uid && w.bookId === req.params.bookId));
-    saveStore();
+    if (!(await persistOrFail(res, 'remove from wishlist'))) return;
     return res.json({ ok: true });
   });
 
-  app.post('/api/customer/favorites/:bookId', requireAuth, (req: AuthRequest, res: Response) => {
+  app.post('/api/customer/favorites/:bookId', requireAuth, async (req: AuthRequest, res: Response) => {
     const store = getStore();
     const uid = req.authUser!.id;
     const bookId = req.params.bookId;
@@ -1582,20 +1629,20 @@ async function startServer() {
     const exists = store.favorites.some((f) => f.userId === uid && f.bookId === bookId);
     if (!exists) {
       store.favorites.unshift({ userId: uid, bookId, createdAt: new Date().toISOString() });
-      saveStore();
+      if (!(await persistOrFail(res, 'save favorite'))) return;
     }
     return res.json({ ok: true, bookId });
   });
 
-  app.delete('/api/customer/favorites/:bookId', requireAuth, (req: AuthRequest, res: Response) => {
+  app.delete('/api/customer/favorites/:bookId', requireAuth, async (req: AuthRequest, res: Response) => {
     const store = getStore();
     const uid = req.authUser!.id;
     store.favorites = store.favorites.filter((f) => !(f.userId === uid && f.bookId === req.params.bookId));
-    saveStore();
+    if (!(await persistOrFail(res, 'remove favorite'))) return;
     return res.json({ ok: true });
   });
 
-  app.put('/api/customer/reading-progress/:bookId', requireAuth, (req: AuthRequest, res: Response) => {
+  app.put('/api/customer/reading-progress/:bookId', requireAuth, async (req: AuthRequest, res: Response) => {
     const schema = z.object({
       currentPage: z.number().int().min(0).max(10000),
       totalPages: z.number().int().min(1).max(10000).optional(),
@@ -1621,7 +1668,7 @@ async function startServer() {
       existing.totalPages = totalPages;
       existing.percent = percent;
       existing.updatedAt = now;
-      saveStore();
+      if (!(await persistOrFail(res, 'save reading progress'))) return;
       return res.json({ progress: existing });
     }
 
@@ -1634,11 +1681,11 @@ async function startServer() {
       updatedAt: now,
     };
     store.readingProgress.unshift(record);
-    saveStore();
+    if (!(await persistOrFail(res, 'save reading progress'))) return;
     return res.json({ progress: record });
   });
 
-  app.post('/api/customer/reviews', requireAuth, requireApprovedMember, rateLimit(10, 60_000), (req: AuthRequest, res: Response) => {
+  app.post('/api/customer/reviews', requireAuth, requireApprovedMember, rateLimit(10, 60_000), async (req: AuthRequest, res: Response) => {
     const schema = z.object({
       bookId: z.string().min(1),
       rating: z.number().int().min(1).max(5),
@@ -1669,12 +1716,12 @@ async function startServer() {
       createdAt: new Date().toISOString(),
     };
     store.reviews.unshift(review);
-    saveStore();
+    if (!(await persistOrFail(res, 'publish review'))) return;
     return res.status(201).json({ review });
   });
 
   // Protected Ebook Access: Mint short-lived download token ONLY if member is approved AND owns book via verified payment or explicit complimentary grant
-  app.post('/api/customer/books/:bookId/download-token', requireAuth, requireApprovedMember, (req: AuthRequest, res: Response) => {
+  app.post('/api/customer/books/:bookId/download-token', requireAuth, requireApprovedMember, async (req: AuthRequest, res: Response) => {
     const store = getStore();
     const uid = req.authUser!.id;
     const bookId = req.params.bookId;
@@ -1699,7 +1746,7 @@ async function startServer() {
     );
 
     entry.lastOpenedAt = new Date().toISOString();
-    saveStore();
+    if (!(await persistOrFail(res, 'prepare download access'))) return;
 
     return res.json({
       downloadUrl: `/api/downloads/${encodeURIComponent(downloadToken)}`,
@@ -1707,7 +1754,7 @@ async function startServer() {
     });
   });
 
-  app.get('/api/downloads/:token', (req: Request, res: Response) => {
+  app.get('/api/downloads/:token', async (req: Request, res: Response) => {
     const payload = verifyToken<{ purpose?: string; uid?: string; bookId?: string; orderId?: string }>(
       req.params.token
     );
@@ -1735,7 +1782,7 @@ async function startServer() {
 
     entry.downloadCount = (entry.downloadCount || 0) + 1;
     entry.lastOpenedAt = new Date().toISOString();
-    saveStore();
+    if (!(await persistOrFail(res, 'record ebook download'))) return;
 
     // Serve real uploaded protected file if present (strict path confinement check)
     if (book.ebookFileReference) {
@@ -1859,8 +1906,7 @@ async function startServer() {
       createdAt: now,
     });
 
-    saveStore();
-    await flushStore();
+    if (!(await persistOrFail(res, 'submit creator membership application'))) return;
     broadcastPublicUpdate('membership');
 
     return res.status(201).json({
@@ -1955,19 +2001,20 @@ async function startServer() {
     };
 
     store.books.unshift(newBook);
-    saveStore();
-    await flushStore();
+    appendAuditLog(
+      {
+        actorId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        actorRole: req.authUser!.role,
+        action: 'creator.book_published',
+        targetType: 'book',
+        targetId: newBook.id,
+        summary: `Approved Book Creator ${req.authUser!.email} created "${newBook.title}" (₹${newBook.price})`,
+      },
+      { skipSave: true }
+    );
+    if (!(await persistOrFail(res, 'publish book'))) return;
     broadcastPublicUpdate('catalog');
-
-    appendAuditLog({
-      actorId: req.authUser!.id,
-      actorEmail: req.authUser!.email,
-      actorRole: req.authUser!.role,
-      action: 'creator.book_published',
-      targetType: 'book',
-      targetId: newBook.id,
-      summary: `Approved Book Creator ${req.authUser!.email} created "${newBook.title}" (₹${newBook.price})`,
-    });
 
     return res.status(201).json({
       book: enrichBook(newBook, store.categories),
@@ -2026,8 +2073,7 @@ async function startServer() {
     };
 
     store.supportConversations.unshift(conversation);
-    saveStore();
-    await flushStore();
+    if (!(await persistOrFail(res, 'send support message'))) return;
     broadcastPublicUpdate('support');
 
     return res.status(201).json({
@@ -2083,8 +2129,7 @@ async function startServer() {
     }
     conv.updatedAt = now;
 
-    saveStore();
-    await flushStore();
+    if (!(await persistOrFail(res, 'send follow-up message'))) return;
     broadcastPublicUpdate('support');
 
     return res.status(201).json({
@@ -2151,19 +2196,20 @@ async function startServer() {
     }
     conv.updatedAt = now;
 
-    saveStore();
-    await flushStore();
+    appendAuditLog(
+      {
+        actorId: admin.id,
+        actorEmail: admin.email,
+        actorRole: admin.role,
+        action: 'support.replied',
+        targetType: 'support_conversation',
+        targetId: conv.id,
+        summary: `Replied to support conversation "${conv.subject}" from ${conv.readerEmail}`,
+      },
+      { skipSave: true }
+    );
+    if (!(await persistOrFail(res, 'send support reply'))) return;
     broadcastPublicUpdate('support');
-
-    appendAuditLog({
-      actorId: admin.id,
-      actorEmail: admin.email,
-      actorRole: admin.role,
-      action: 'support.replied',
-      targetType: 'support_conversation',
-      targetId: conv.id,
-      summary: `Replied to support conversation "${conv.subject}" from ${conv.readerEmail}`,
-    });
 
     return res.json({
       conversation: conv,
@@ -2189,19 +2235,20 @@ async function startServer() {
     conv.status = parsed.data.status;
     conv.updatedAt = new Date().toISOString();
 
-    saveStore();
-    await flushStore();
+    appendAuditLog(
+      {
+        actorId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        actorRole: req.authUser!.role,
+        action: 'support.status_updated',
+        targetType: 'support_conversation',
+        targetId: conv.id,
+        summary: `Updated support conversation "${conv.subject}" status to ${conv.status}`,
+      },
+      { skipSave: true }
+    );
+    if (!(await persistOrFail(res, 'update support status'))) return;
     broadcastPublicUpdate('support');
-
-    appendAuditLog({
-      actorId: req.authUser!.id,
-      actorEmail: req.authUser!.email,
-      actorRole: req.authUser!.role,
-      action: 'support.status_updated',
-      targetType: 'support_conversation',
-      targetId: conv.id,
-      summary: `Updated support conversation "${conv.subject}" status to ${conv.status}`,
-    });
 
     return res.json({
       conversation: conv,
@@ -2383,7 +2430,7 @@ async function startServer() {
 
         store.orders.unshift(order);
         store.payments.unshift(payment);
-        saveStore();
+        if (!(await persistOrFail(res, 'save checkout order'))) return;
 
         return res.status(201).json({
           provider: 'razorpay',
@@ -2433,7 +2480,7 @@ async function startServer() {
 
     store.orders.unshift(order);
     store.payments.unshift(payment);
-    saveStore();
+    if (!(await persistOrFail(res, 'save sandbox checkout order'))) return;
 
     return res.status(201).json({
       provider: 'razorpay_test_sandbox',
@@ -2498,11 +2545,14 @@ async function startServer() {
         order.paymentStatus = 'failed';
         order.updatedAt = new Date().toISOString();
         payment.status = 'failed';
-        saveStore();
+        await persistStore().catch((err) => {
+          console.error('[VINOTH BOOKS] Failed persisting invalid-signature payment status:', err instanceof Error ? err.message : err);
+        });
         return res.status(403).json({ error: 'Razorpay payment signature verification failed.' });
       }
 
       fulfillOrderAtomically(order, payment, razorpayPaymentId, `Razorpay (${methodLabel})`);
+      if (!(await persistOrFail(res, 'confirm payment and unlock ebooks'))) return;
       return res.json({
         order,
         payment,
@@ -2539,7 +2589,7 @@ async function startServer() {
       payment.status = 'failed';
       payment.razorpayPaymentId = failedPayId;
       payment.providerReference = failedPayId;
-      saveStore();
+      if (!(await persistOrFail(res, 'record declined test payment'))) return;
       return res.status(402).json({
         error: 'Test Mode simulated a declined payment. No ebook access was granted.',
         order,
@@ -2549,6 +2599,7 @@ async function startServer() {
 
     const verifiedTestPaymentId = `pay_test_${crypto.randomBytes(6).toString('hex')}`;
     fulfillOrderAtomically(order, payment, verifiedTestPaymentId, `Razorpay Test (${methodLabel})`);
+    if (!(await persistOrFail(res, 'confirm test payment and unlock ebooks'))) return;
 
     return res.json({
       order,
@@ -2581,7 +2632,7 @@ async function startServer() {
     res.json({ books });
   });
 
-  app.post('/api/admin/books', requireRoles('owner', 'admin', 'editor'), (req: AuthRequest, res: Response) => {
+  app.post('/api/admin/books', requireRoles('owner', 'admin', 'editor'), async (req: AuthRequest, res: Response) => {
     const parsed = bookInputSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: 'Invalid book details.', details: parsed.error.flatten() });
@@ -2637,23 +2688,25 @@ async function startServer() {
     };
 
     store.books.unshift(book);
-    saveStore();
+    appendAuditLog(
+      {
+        actorId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        actorRole: req.authUser!.role,
+        action: 'book.created',
+        targetType: 'book',
+        targetId: book.id,
+        summary: `Created ebook "${book.title}" (₹${book.price})`,
+      },
+      { skipSave: true }
+    );
+    if (!(await persistOrFail(res, 'create book'))) return;
     broadcastPublicUpdate('catalog');
-
-    appendAuditLog({
-      actorId: req.authUser!.id,
-      actorEmail: req.authUser!.email,
-      actorRole: req.authUser!.role,
-      action: 'book.created',
-      targetType: 'book',
-      targetId: book.id,
-      summary: `Created ebook "${book.title}" (₹${book.price})`,
-    });
 
     return res.status(201).json({ book: enrichBook(book, store.categories) });
   });
 
-  app.put('/api/admin/books/:id', requireRoles('owner', 'admin', 'editor'), (req: AuthRequest, res: Response) => {
+  app.put('/api/admin/books/:id', requireRoles('owner', 'admin', 'editor'), async (req: AuthRequest, res: Response) => {
     const store = getStore();
     const book = store.books.find((b) => b.id === req.params.id);
     if (!book) return res.status(404).json({ error: 'Book not found.' });
@@ -2703,7 +2756,19 @@ async function startServer() {
     book.currency = 'INR';
     book.updatedAt = new Date().toISOString();
 
-    saveStore();
+    appendAuditLog(
+      {
+        actorId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        actorRole: req.authUser!.role,
+        action: 'book.updated',
+        targetType: 'book',
+        targetId: book.id,
+        summary: `Updated ebook "${book.title}" (₹${book.price})`,
+      },
+      { skipSave: true }
+    );
+    if (!(await persistOrFail(res, 'update book'))) return;
     broadcastPublicUpdate('catalog');
 
     // Safe PDF replacement cleanup: remove old protected file ONLY AFTER DB update succeeds & no other book references it
@@ -2719,27 +2784,19 @@ async function startServer() {
         try {
           fs.unlinkSync(oldResolved);
           store.media = store.media.filter((m) => m.filename !== oldName);
-          saveStore();
+          await persistStore().catch((err) => {
+            console.error('[VINOTH BOOKS] Failed persisting replaced media cleanup:', err instanceof Error ? err.message : err);
+          });
         } catch {
           // Non-fatal cleanup
         }
       }
     }
 
-    appendAuditLog({
-      actorId: req.authUser!.id,
-      actorEmail: req.authUser!.email,
-      actorRole: req.authUser!.role,
-      action: 'book.updated',
-      targetType: 'book',
-      targetId: book.id,
-      summary: `Updated ebook "${book.title}" (₹${book.price})`,
-    });
-
     return res.json({ book: enrichBook(book, store.categories) });
   });
 
-  app.post('/api/admin/books/:id/duplicate', requireRoles('owner', 'admin', 'editor'), (req: AuthRequest, res: Response) => {
+  app.post('/api/admin/books/:id/duplicate', requireRoles('owner', 'admin', 'editor'), async (req: AuthRequest, res: Response) => {
     const store = getStore();
     const source = store.books.find((b) => b.id === req.params.id);
     if (!source) return res.status(404).json({ error: 'Book not found.' });
@@ -2756,21 +2813,24 @@ async function startServer() {
       updatedAt: now,
     };
     store.books.unshift(copy);
-    saveStore();
+    appendAuditLog(
+      {
+        actorId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        actorRole: req.authUser!.role,
+        action: 'book.duplicated',
+        targetType: 'book',
+        targetId: copy.id,
+        summary: `Duplicated "${source.title}" as draft`,
+      },
+      { skipSave: true }
+    );
+    if (!(await persistOrFail(res, 'duplicate book'))) return;
     broadcastPublicUpdate('catalog');
-    appendAuditLog({
-      actorId: req.authUser!.id,
-      actorEmail: req.authUser!.email,
-      actorRole: req.authUser!.role,
-      action: 'book.duplicated',
-      targetType: 'book',
-      targetId: copy.id,
-      summary: `Duplicated "${source.title}" as draft`,
-    });
     return res.status(201).json({ book: enrichBook(copy, store.categories) });
   });
 
-  app.post('/api/admin/books/bulk', requireRoles('owner', 'admin', 'editor'), (req: AuthRequest, res: Response) => {
+  app.post('/api/admin/books/bulk', requireRoles('owner', 'admin', 'editor'), async (req: AuthRequest, res: Response) => {
     const schema = z.object({
       ids: z.array(z.string().min(1)).min(1).max(100),
       action: z.enum(['publish', 'unpublish', 'archive', 'delete']),
@@ -2814,21 +2874,24 @@ async function startServer() {
       }
     }
 
-    saveStore();
+    appendAuditLog(
+      {
+        actorId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        actorRole: req.authUser!.role,
+        action: `book.bulk_${parsed.data.action}`,
+        targetType: 'book',
+        targetId: parsed.data.ids.join(','),
+        summary: `Bulk ${parsed.data.action} applied to ${affected} book(s)`,
+      },
+      { skipSave: true }
+    );
+    if (!(await persistOrFail(res, 'apply bulk book action'))) return;
     broadcastPublicUpdate('catalog');
-    appendAuditLog({
-      actorId: req.authUser!.id,
-      actorEmail: req.authUser!.email,
-      actorRole: req.authUser!.role,
-      action: `book.bulk_${parsed.data.action}`,
-      targetType: 'book',
-      targetId: parsed.data.ids.join(','),
-      summary: `Bulk ${parsed.data.action} applied to ${affected} book(s)`,
-    });
     return res.json({ affected });
   });
 
-  app.delete('/api/admin/books/:id', requireRoles('owner', 'admin'), (req: AuthRequest, res: Response) => {
+  app.delete('/api/admin/books/:id', requireRoles('owner', 'admin'), async (req: AuthRequest, res: Response) => {
     const store = getStore();
     const book = store.books.find((b) => b.id === req.params.id);
     if (!book) return res.status(404).json({ error: 'Book not found.' });
@@ -2842,18 +2905,20 @@ async function startServer() {
     } else {
       store.books = store.books.filter((b) => b.id !== book.id);
     }
-    saveStore();
+    appendAuditLog(
+      {
+        actorId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        actorRole: req.authUser!.role,
+        action: hasPurchases ? 'book.archived' : 'book.deleted',
+        targetType: 'book',
+        targetId: book.id,
+        summary: `${hasPurchases ? 'Archived (preserving customer library)' : 'Deleted'} ebook "${book.title}"`,
+      },
+      { skipSave: true }
+    );
+    if (!(await persistOrFail(res, hasPurchases ? 'archive book' : 'delete book'))) return;
     broadcastPublicUpdate('catalog');
-
-    appendAuditLog({
-      actorId: req.authUser!.id,
-      actorEmail: req.authUser!.email,
-      actorRole: req.authUser!.role,
-      action: hasPurchases ? 'book.archived' : 'book.deleted',
-      targetType: 'book',
-      targetId: book.id,
-      summary: `${hasPurchases ? 'Archived (preserving customer library)' : 'Deleted'} ebook "${book.title}"`,
-    });
 
     return res.json({
       ok: true,
@@ -2872,7 +2937,7 @@ async function startServer() {
     res.json({ categories: [...store.categories].sort((a, b) => a.sortOrder - b.sortOrder) });
   });
 
-  app.post('/api/admin/categories', requireRoles('owner', 'admin', 'editor'), (req: AuthRequest, res: Response) => {
+  app.post('/api/admin/categories', requireRoles('owner', 'admin', 'editor'), async (req: AuthRequest, res: Response) => {
     const schema = z.object({
       name: z.string().trim().min(2).max(60),
       description: z.string().trim().max(240).optional().default(''),
@@ -2895,12 +2960,12 @@ async function startServer() {
       updatedAt: now,
     };
     store.categories.push(category);
-    saveStore();
+    if (!(await persistOrFail(res, 'create category'))) return;
     broadcastPublicUpdate('catalog');
     return res.status(201).json({ category });
   });
 
-  app.put('/api/admin/categories/:id', requireRoles('owner', 'admin', 'editor'), (req: AuthRequest, res: Response) => {
+  app.put('/api/admin/categories/:id', requireRoles('owner', 'admin', 'editor'), async (req: AuthRequest, res: Response) => {
     const store = getStore();
     const cat = store.categories.find((c) => c.id === req.params.id);
     if (!cat) return res.status(404).json({ error: 'Category not found.' });
@@ -2912,19 +2977,19 @@ async function startServer() {
     if (typeof req.body?.featured === 'boolean') cat.featured = req.body.featured;
     if (typeof req.body?.sortOrder === 'number') cat.sortOrder = req.body.sortOrder;
     cat.updatedAt = new Date().toISOString();
-    saveStore();
+    if (!(await persistOrFail(res, 'update category'))) return;
     broadcastPublicUpdate('catalog');
     return res.json({ category: cat });
   });
 
-  app.delete('/api/admin/categories/:id', requireRoles('owner', 'admin'), (req: AuthRequest, res: Response) => {
+  app.delete('/api/admin/categories/:id', requireRoles('owner', 'admin'), async (req: AuthRequest, res: Response) => {
     const store = getStore();
     const inUse = store.books.some((b) => b.categoryId === req.params.id && !b.archived);
     if (inUse) {
       return res.status(400).json({ error: 'Reassign books in this category before deleting it.' });
     }
     store.categories = store.categories.filter((c) => c.id !== req.params.id);
-    saveStore();
+    if (!(await persistOrFail(res, 'delete category'))) return;
     broadcastPublicUpdate('catalog');
     return res.json({ ok: true });
   });
@@ -2933,7 +2998,7 @@ async function startServer() {
     res.json({ authors: getStore().authors });
   });
 
-  app.post('/api/admin/authors', requireRoles('owner', 'admin', 'editor'), (req: AuthRequest, res: Response) => {
+  app.post('/api/admin/authors', requireRoles('owner', 'admin', 'editor'), async (req: AuthRequest, res: Response) => {
     const schema = z.object({
       name: z.string().trim().min(2).max(100),
       bio: z.string().trim().max(500).optional().default(''),
@@ -2952,15 +3017,15 @@ async function startServer() {
       createdAt: new Date().toISOString(),
     };
     store.authors.unshift(author);
-    saveStore();
+    if (!(await persistOrFail(res, 'create author'))) return;
     broadcastPublicUpdate('catalog');
     return res.status(201).json({ author });
   });
 
-  app.delete('/api/admin/authors/:id', requireRoles('owner', 'admin'), (req: AuthRequest, res: Response) => {
+  app.delete('/api/admin/authors/:id', requireRoles('owner', 'admin'), async (req: AuthRequest, res: Response) => {
     const store = getStore();
     store.authors = store.authors.filter((a) => a.id !== req.params.id);
-    saveStore();
+    if (!(await persistOrFail(res, 'delete author'))) return;
     broadcastPublicUpdate('catalog');
     return res.json({ ok: true });
   });
@@ -3035,8 +3100,7 @@ async function startServer() {
       parsed.data.internalNote,
       effectiveScope
     );
-    saveStore();
-    await flushStore();
+    if (!(await persistOrFail(res, 'save membership decision'))) return;
     broadcastPublicUpdate('membership');
 
     return res.json({
@@ -3049,7 +3113,7 @@ async function startServer() {
   });
 
   // Admin-created member (NEVER collects plaintext password; mints single-use setup invitation link!)
-  app.post('/api/admin/members/create', requireRoles('owner', 'admin'), (req: AuthRequest, res: Response) => {
+  app.post('/api/admin/members/create', requireRoles('owner', 'admin'), async (req: AuthRequest, res: Response) => {
     const store = getStore();
     if (!store.settings.membership.allowInvitations) {
       return res.status(403).json({ error: 'Admin member invitations are disabled in Membership Settings.' });
@@ -3127,17 +3191,19 @@ async function startServer() {
       createdAt: now,
     });
 
-    saveStore();
-
-    appendAuditLog({
-      actorId: req.authUser!.id,
-      actorEmail: req.authUser!.email,
-      actorRole: req.authUser!.role,
-      action: 'member.admin_created',
-      targetType: 'member',
-      targetId: user.id,
-      summary: `Created member ${user.email} (${user.membershipStatus}) and issued setup invitation`,
-    });
+    appendAuditLog(
+      {
+        actorId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        actorRole: req.authUser!.role,
+        action: 'member.admin_created',
+        targetType: 'member',
+        targetId: user.id,
+        summary: `Created member ${user.email} (${user.membershipStatus}) and issued setup invitation`,
+      },
+      { skipSave: true }
+    );
+    if (!(await persistOrFail(res, 'create member'))) return;
 
     return res.status(201).json({
       user: toPublicUser(user, true),
@@ -3147,7 +3213,7 @@ async function startServer() {
   });
 
   // Explicit complimentary ebook access grant (strictly separate from membership approval & audited!)
-  app.post('/api/admin/members/:userId/complimentary', requireRoles('owner', 'admin'), (req: AuthRequest, res: Response) => {
+  app.post('/api/admin/members/:userId/complimentary', requireRoles('owner', 'admin'), async (req: AuthRequest, res: Response) => {
     const schema = z.object({
       bookId: z.string().min(1),
       reason: z.string().trim().min(3).max(240),
@@ -3179,22 +3245,25 @@ async function startServer() {
       purchasedAt: new Date().toISOString(),
       downloadCount: 0,
     });
-    saveStore();
 
-    appendAuditLog({
-      actorId: req.authUser!.id,
-      actorEmail: req.authUser!.email,
-      actorRole: req.authUser!.role,
-      action: 'library.complimentary_granted',
-      targetType: 'member',
-      targetId: member.id,
-      summary: `Granted complimentary access to "${book.title}" for ${member.email} (${sanitizeText(parsed.data.reason)})`,
-    });
+    appendAuditLog(
+      {
+        actorId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        actorRole: req.authUser!.role,
+        action: 'library.complimentary_granted',
+        targetType: 'member',
+        targetId: member.id,
+        summary: `Granted complimentary access to "${book.title}" for ${member.email} (${sanitizeText(parsed.data.reason)})`,
+      },
+      { skipSave: true }
+    );
+    if (!(await persistOrFail(res, 'grant complimentary ebook access'))) return;
 
     return res.status(201).json({ ok: true, message: `Complimentary access granted for "${book.title}".` });
   });
 
-  app.patch('/api/admin/customers/:id', requireRoles('owner', 'admin', 'support'), (req: AuthRequest, res: Response) => {
+  app.patch('/api/admin/customers/:id', requireRoles('owner', 'admin', 'support'), async (req: AuthRequest, res: Response) => {
     const store = getStore();
     const target = store.users.find((u) => u.id === req.params.id);
     if (!target) return res.status(404).json({ error: 'Customer not found.' });
@@ -3229,7 +3298,7 @@ async function startServer() {
       );
     }
 
-    saveStore();
+    if (!(await persistOrFail(res, 'update customer record'))) return;
     return res.json({ customer: toPublicUser(target, true) });
   });
 
@@ -3243,22 +3312,25 @@ async function startServer() {
     });
   });
 
-  app.patch('/api/admin/orders/:id/notes', requireRoles('owner', 'admin', 'support'), (req: AuthRequest, res: Response) => {
+  app.patch('/api/admin/orders/:id/notes', requireRoles('owner', 'admin', 'support'), async (req: AuthRequest, res: Response) => {
     const store = getStore();
     const order = store.orders.find((o) => o.id === req.params.id);
     if (!order) return res.status(404).json({ error: 'Order not found.' });
     order.internalNotes = sanitizeText(String(req.body?.internalNotes || ''));
     order.updatedAt = new Date().toISOString();
-    saveStore();
-    appendAuditLog({
-      actorId: req.authUser!.id,
-      actorEmail: req.authUser!.email,
-      actorRole: req.authUser!.role,
-      action: 'order.notes_updated',
-      targetType: 'order',
-      targetId: order.id,
-      summary: `Updated internal notes on order ${order.orderNumber}`,
-    });
+    appendAuditLog(
+      {
+        actorId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        actorRole: req.authUser!.role,
+        action: 'order.notes_updated',
+        targetType: 'order',
+        targetId: order.id,
+        summary: `Updated internal notes on order ${order.orderNumber}`,
+      },
+      { skipSave: true }
+    );
+    if (!(await persistOrFail(res, 'save order notes'))) return;
     return res.json({ order });
   });
 
@@ -3332,17 +3404,20 @@ async function startServer() {
         store.library = store.library.filter((l) => l.orderId !== order.id);
       }
     }
-    saveStore();
 
-    appendAuditLog({
-      actorId: req.authUser!.id,
-      actorEmail: req.authUser!.email,
-      actorRole: req.authUser!.role,
-      action: 'payment.refunded',
-      targetType: 'payment',
-      targetId: payment.id,
-      summary: `Refunded ₹${payment.amount.toLocaleString('en-IN')} for ${payment.orderNumber} (${refundRef})`,
-    });
+    appendAuditLog(
+      {
+        actorId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        actorRole: req.authUser!.role,
+        action: 'payment.refunded',
+        targetType: 'payment',
+        targetId: payment.id,
+        summary: `Refunded ₹${payment.amount.toLocaleString('en-IN')} for ${payment.orderNumber} (${refundRef})`,
+      },
+      { skipSave: true }
+    );
+    if (!(await persistOrFail(res, 'save refund record'))) return;
 
     return res.json({ payment, order, message: 'Refund processed and original transaction preserved.' });
   });
@@ -3354,7 +3429,7 @@ async function startServer() {
     res.json({ status: getRazorpayConfigStatus() });
   });
 
-  app.put('/api/admin/razorpay/settings', requireRoles('owner', 'admin'), (req: AuthRequest, res: Response) => {
+  app.put('/api/admin/razorpay/settings', requireRoles('owner', 'admin'), async (req: AuthRequest, res: Response) => {
     const store = getStore();
     const schema = z.object({
       enabled: z.boolean().optional(),
@@ -3392,18 +3467,20 @@ async function startServer() {
     store.settings.razorpayEnabled = store.razorpayMeta.enabled;
     store.settings.razorpayMode = store.razorpayMeta.mode;
     store.settings.updatedAt = new Date().toISOString();
-    saveStore();
+    appendAuditLog(
+      {
+        actorId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        actorRole: req.authUser!.role,
+        action: 'razorpay.settings_updated',
+        targetType: 'razorpay',
+        targetId: 'gateway',
+        summary: `Updated Razorpay gateway (enabled=${store.razorpayMeta.enabled}, mode=${store.razorpayMeta.mode})`,
+      },
+      { skipSave: true }
+    );
+    if (!(await persistOrFail(res, 'save Razorpay settings'))) return;
     broadcastPublicUpdate('settings');
-
-    appendAuditLog({
-      actorId: req.authUser!.id,
-      actorEmail: req.authUser!.email,
-      actorRole: req.authUser!.role,
-      action: 'razorpay.settings_updated',
-      targetType: 'razorpay',
-      targetId: 'gateway',
-      summary: `Updated Razorpay gateway (enabled=${store.razorpayMeta.enabled}, mode=${store.razorpayMeta.mode})`,
-    });
 
     return res.json({ status: getRazorpayConfigStatus() });
   });
@@ -3418,7 +3495,7 @@ async function startServer() {
       store.razorpayMeta.lastTestedAt = now;
       store.razorpayMeta.lastTestMessage =
         'Test Mode Sandbox verified (HMAC-SHA256). Add RAZORPAY_KEY_ID & RAZORPAY_KEY_SECRET in server Secrets to connect live Razorpay API.';
-      saveStore();
+      if (!(await persistOrFail(res, 'save Razorpay test status'))) return;
       return res.json({
         ok: true,
         sandboxOnly: true,
@@ -3437,7 +3514,9 @@ async function startServer() {
         store.razorpayMeta.testVerified = false;
         store.razorpayMeta.lastTestedAt = now;
         store.razorpayMeta.lastTestMessage = errJson.error?.description || `Razorpay API returned HTTP ${pingRes.status}`;
-        saveStore();
+        await persistStore().catch((err) => {
+          console.error('[VINOTH BOOKS] Failed persisting Razorpay test failure:', err instanceof Error ? err.message : err);
+        });
         return res.status(400).json({
           ok: false,
           error: store.razorpayMeta.lastTestMessage,
@@ -3448,17 +3527,20 @@ async function startServer() {
       store.razorpayMeta.testVerified = true;
       store.razorpayMeta.lastTestedAt = now;
       store.razorpayMeta.lastTestMessage = `Verified backend connection to Razorpay API (${creds.keyId.startsWith('rzp_live_') ? 'Live Key' : 'Test Key'}).`;
-      saveStore();
 
-      appendAuditLog({
-        actorId: req.authUser!.id,
-        actorEmail: req.authUser!.email,
-        actorRole: req.authUser!.role,
-        action: 'razorpay.connection_tested',
-        targetType: 'razorpay',
-        targetId: 'gateway',
-        summary: store.razorpayMeta.lastTestMessage,
-      });
+      appendAuditLog(
+        {
+          actorId: req.authUser!.id,
+          actorEmail: req.authUser!.email,
+          actorRole: req.authUser!.role,
+          action: 'razorpay.connection_tested',
+          targetType: 'razorpay',
+          targetId: 'gateway',
+          summary: store.razorpayMeta.lastTestMessage,
+        },
+        { skipSave: true }
+      );
+      if (!(await persistOrFail(res, 'save Razorpay verification result'))) return;
 
       return res.json({
         ok: true,
@@ -3482,7 +3564,7 @@ async function startServer() {
     res.json({ coupons: getStore().coupons });
   });
 
-  app.post('/api/admin/coupons', requireRoles('owner', 'admin'), (req: AuthRequest, res: Response) => {
+  app.post('/api/admin/coupons', requireRoles('owner', 'admin'), async (req: AuthRequest, res: Response) => {
     const parsed = couponInputSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'Invalid coupon details.' });
     const store = getStore();
@@ -3497,23 +3579,23 @@ async function startServer() {
       createdAt: new Date().toISOString(),
     };
     store.coupons.unshift(coupon);
-    saveStore();
+    if (!(await persistOrFail(res, 'create coupon'))) return;
     return res.status(201).json({ coupon });
   });
 
-  app.patch('/api/admin/coupons/:id', requireRoles('owner', 'admin'), (req: AuthRequest, res: Response) => {
+  app.patch('/api/admin/coupons/:id', requireRoles('owner', 'admin'), async (req: AuthRequest, res: Response) => {
     const store = getStore();
     const coupon = store.coupons.find((c) => c.id === req.params.id);
     if (!coupon) return res.status(404).json({ error: 'Coupon not found.' });
     if (typeof req.body?.active === 'boolean') coupon.active = req.body.active;
-    saveStore();
+    if (!(await persistOrFail(res, 'update coupon'))) return;
     return res.json({ coupon });
   });
 
-  app.delete('/api/admin/coupons/:id', requireRoles('owner', 'admin'), (req: AuthRequest, res: Response) => {
+  app.delete('/api/admin/coupons/:id', requireRoles('owner', 'admin'), async (req: AuthRequest, res: Response) => {
     const store = getStore();
     store.coupons = store.coupons.filter((c) => c.id !== req.params.id);
-    saveStore();
+    if (!(await persistOrFail(res, 'delete coupon'))) return;
     return res.json({ ok: true });
   });
 
@@ -3521,19 +3603,19 @@ async function startServer() {
     res.json({ reviews: getStore().reviews });
   });
 
-  app.patch('/api/admin/reviews/:id', requireRoles('owner', 'admin', 'editor'), (req: AuthRequest, res: Response) => {
+  app.patch('/api/admin/reviews/:id', requireRoles('owner', 'admin', 'editor'), async (req: AuthRequest, res: Response) => {
     const store = getStore();
     const review = store.reviews.find((r) => r.id === req.params.id);
     if (!review) return res.status(404).json({ error: 'Review not found.' });
     if (typeof req.body?.approved === 'boolean') review.approved = req.body.approved;
-    saveStore();
+    if (!(await persistOrFail(res, 'moderate review'))) return;
     return res.json({ review });
   });
 
-  app.delete('/api/admin/reviews/:id', requireRoles('owner', 'admin'), (req: AuthRequest, res: Response) => {
+  app.delete('/api/admin/reviews/:id', requireRoles('owner', 'admin'), async (req: AuthRequest, res: Response) => {
     const store = getStore();
     store.reviews = store.reviews.filter((r) => r.id !== req.params.id);
-    saveStore();
+    if (!(await persistOrFail(res, 'delete review'))) return;
     return res.json({ ok: true });
   });
 
@@ -3589,8 +3671,7 @@ async function startServer() {
     const store = getStore();
     const base = store.homepageDraft || store.homepage;
     store.homepageDraft = sanitizeHomepagePayload((req.body || {}) as Record<string, unknown>, base);
-    saveStore();
-    await flushStore();
+    if (!(await persistOrFail(res, 'save design draft'))) return;
     return res.json({ draft: store.homepageDraft, message: 'Draft saved (not yet live to visitors).' });
   });
 
@@ -3607,19 +3688,20 @@ async function startServer() {
     }
     store.homepage = { ...source, updatedAt: new Date().toISOString() };
     store.homepageDraft = undefined;
-    saveStore();
-    await flushStore();
+    appendAuditLog(
+      {
+        actorId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        actorRole: req.authUser!.role,
+        action: 'design.published',
+        targetType: 'homepage',
+        targetId: 'main',
+        summary: 'Published Website Design Studio changes live to all visitors',
+      },
+      { skipSave: true }
+    );
+    if (!(await persistOrFail(res, 'publish design changes'))) return;
     broadcastPublicUpdate('homepage');
-
-    appendAuditLog({
-      actorId: req.authUser!.id,
-      actorEmail: req.authUser!.email,
-      actorRole: req.authUser!.role,
-      action: 'design.published',
-      targetType: 'homepage',
-      targetId: 'main',
-      summary: 'Published Website Design Studio changes live to all visitors',
-    });
 
     return res.json({
       homepage: store.homepage,
@@ -3628,7 +3710,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/admin/design/restore/:index', requireRoles('owner', 'admin', 'editor'), (req: AuthRequest, res: Response) => {
+  app.post('/api/admin/design/restore/:index', requireRoles('owner', 'admin', 'editor'), async (req: AuthRequest, res: Response) => {
     const store = getStore();
     const idx = Number(req.params.index);
     if (!Number.isInteger(idx) || idx < 0 || idx >= store.homepageHistory.length) {
@@ -3638,29 +3720,31 @@ async function startServer() {
     store.homepageHistory.unshift({ ...store.homepage });
     store.homepage = { ...targetVersion, updatedAt: new Date().toISOString() };
     store.homepageDraft = undefined;
-    saveStore();
+    appendAuditLog(
+      {
+        actorId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        actorRole: req.authUser!.role,
+        action: 'design.restored',
+        targetType: 'homepage',
+        targetId: 'main',
+        summary: `Restored previous homepage version from ${targetVersion.updatedAt}`,
+      },
+      { skipSave: true }
+    );
+    if (!(await persistOrFail(res, 'restore homepage version'))) return;
     broadcastPublicUpdate('homepage');
-
-    appendAuditLog({
-      actorId: req.authUser!.id,
-      actorEmail: req.authUser!.email,
-      actorRole: req.authUser!.role,
-      action: 'design.restored',
-      targetType: 'homepage',
-      targetId: 'main',
-      summary: `Restored previous homepage version from ${targetVersion.updatedAt}`,
-    });
 
     return res.json({ homepage: store.homepage, history: store.homepageHistory });
   });
 
   // Backwards-compatible PUT /api/admin/homepage publishes directly
-  app.put('/api/admin/homepage', requireRoles('owner', 'admin', 'editor'), (req: AuthRequest, res: Response) => {
+  app.put('/api/admin/homepage', requireRoles('owner', 'admin', 'editor'), async (req: AuthRequest, res: Response) => {
     const store = getStore();
     store.homepageHistory.unshift({ ...store.homepage });
     store.homepage = sanitizeHomepagePayload((req.body || {}) as Record<string, unknown>, store.homepage);
     store.homepageDraft = undefined;
-    saveStore();
+    if (!(await persistOrFail(res, 'update homepage'))) return;
     broadcastPublicUpdate('homepage');
     return res.json({ homepage: store.homepage });
   });
@@ -3670,7 +3754,7 @@ async function startServer() {
     res.json({ announcements: getStore().announcements });
   });
 
-  app.post('/api/admin/announcements', requireRoles('owner', 'admin', 'editor'), (req: AuthRequest, res: Response) => {
+  app.post('/api/admin/announcements', requireRoles('owner', 'admin', 'editor'), async (req: AuthRequest, res: Response) => {
     const schema = z.object({
       title: z.string().trim().min(2).max(120),
       message: z.string().trim().min(4).max(400),
@@ -3689,15 +3773,15 @@ async function startServer() {
       createdAt: new Date().toISOString(),
     };
     store.announcements.unshift(ann);
-    saveStore();
+    if (!(await persistOrFail(res, 'create announcement'))) return;
     broadcastPublicUpdate('announcements');
     return res.status(201).json({ announcement: ann });
   });
 
-  app.delete('/api/admin/announcements/:id', requireRoles('owner', 'admin', 'editor'), (req: AuthRequest, res: Response) => {
+  app.delete('/api/admin/announcements/:id', requireRoles('owner', 'admin', 'editor'), async (req: AuthRequest, res: Response) => {
     const store = getStore();
     store.announcements = store.announcements.filter((a) => a.id !== req.params.id);
-    saveStore();
+    if (!(await persistOrFail(res, 'delete announcement'))) return;
     broadcastPublicUpdate('announcements');
     return res.json({ ok: true });
   });
@@ -3721,7 +3805,7 @@ async function startServer() {
       });
     }
 
-    upload.single('file')(req, res, (err) => {
+    upload.single('file')(req, res, async (err) => {
       if (err) {
         const msg = err instanceof Error ? err.message : 'Upload failed.';
         recordUploadFailure(String(req.body?.originalName || 'file'), msg);
@@ -3788,17 +3872,19 @@ async function startServer() {
         createdAt: new Date().toISOString(),
       };
       store.media.unshift(asset);
-      saveStore();
-
-      appendAuditLog({
-        actorId: req.authUser!.id,
-        actorEmail: req.authUser!.email,
-        actorRole: req.authUser!.role,
-        action: 'media.uploaded',
-        targetType: 'media',
-        targetId: asset.id,
-        summary: `Uploaded ${asset.visibility} ${category} asset "${asset.originalName}" (${Math.round(asset.sizeBytes / 1024)} KB)`,
-      });
+      appendAuditLog(
+        {
+          actorId: req.authUser!.id,
+          actorEmail: req.authUser!.email,
+          actorRole: req.authUser!.role,
+          action: 'media.uploaded',
+          targetType: 'media',
+          targetId: asset.id,
+          summary: `Uploaded ${asset.visibility} ${category} asset "${asset.originalName}" (${Math.round(asset.sizeBytes / 1024)} KB)`,
+        },
+        { skipSave: true }
+      );
+      if (!(await persistOrFail(res, 'save uploaded media metadata'))) return;
 
       return res.status(201).json({
         asset,
@@ -3807,7 +3893,7 @@ async function startServer() {
     });
   });
 
-  app.delete('/api/admin/media/:id', requireRoles('owner', 'admin'), (req: AuthRequest, res: Response) => {
+  app.delete('/api/admin/media/:id', requireRoles('owner', 'admin'), async (req: AuthRequest, res: Response) => {
     const store = getStore();
     const asset = store.media.find((m) => m.id === req.params.id);
     if (!asset) return res.status(404).json({ error: 'Asset not found.' });
@@ -3830,7 +3916,7 @@ async function startServer() {
       }
     }
     store.media = store.media.filter((m) => m.id !== asset.id);
-    saveStore();
+    if (!(await persistOrFail(res, 'delete media record'))) return;
     return res.json({ ok: true });
   });
 
@@ -3842,7 +3928,7 @@ async function startServer() {
     res.json({ staff: store.users.map((u) => toPublicUser(u, true)) });
   });
 
-  app.patch('/api/admin/staff/:id/role', requireRoles('owner'), (req: AuthRequest, res: Response) => {
+  app.patch('/api/admin/staff/:id/role', requireRoles('owner'), async (req: AuthRequest, res: Response) => {
     const role = req.body?.role as UserRole;
     if (!['customer', 'support', 'editor', 'admin'].includes(role)) {
       return res.status(400).json({ error: 'Invalid role selection.' });
@@ -3858,17 +3944,19 @@ async function startServer() {
     if (role !== 'customer') {
       target.membershipStatus = 'approved';
     }
-    saveStore();
-
-    appendAuditLog({
-      actorId: req.authUser!.id,
-      actorEmail: req.authUser!.email,
-      actorRole: req.authUser!.role,
-      action: 'staff.role_changed',
-      targetType: 'user',
-      targetId: target.id,
-      summary: `Changed role for ${target.email} from ${previous} to ${role}`,
-    });
+    appendAuditLog(
+      {
+        actorId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        actorRole: req.authUser!.role,
+        action: 'staff.role_changed',
+        targetType: 'user',
+        targetId: target.id,
+        summary: `Changed role for ${target.email} from ${previous} to ${role}`,
+      },
+      { skipSave: true }
+    );
+    if (!(await persistOrFail(res, 'update staff role'))) return;
 
     return res.json({ user: toPublicUser(target, true) });
   });
@@ -3929,24 +4017,25 @@ async function startServer() {
 
     store.settings.defaultCurrency = 'INR';
     store.settings.updatedAt = new Date().toISOString();
-    saveStore();
-    await flushStore();
+    appendAuditLog(
+      {
+        actorId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        actorRole: req.authUser!.role,
+        action: 'settings.updated',
+        targetType: 'settings',
+        targetId: 'global',
+        summary: 'Updated site & membership policy settings',
+      },
+      { skipSave: true }
+    );
+    if (!(await persistOrFail(res, 'save site settings'))) return;
     broadcastPublicUpdate('settings');
-
-    appendAuditLog({
-      actorId: req.authUser!.id,
-      actorEmail: req.authUser!.email,
-      actorRole: req.authUser!.role,
-      action: 'settings.updated',
-      targetType: 'settings',
-      targetId: 'global',
-      summary: 'Updated site & membership policy settings',
-    });
 
     return res.json({ settings: store.settings });
   });
 
-  app.get('/api/admin/reports/export', requireRoles('owner', 'admin'), (req: AuthRequest, res: Response) => {
+  app.get('/api/admin/reports/export', requireRoles('owner', 'admin'), async (req: AuthRequest, res: Response) => {
     const type = String(req.query.type || 'sales');
     const store = getStore();
     const csvEscape = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
@@ -4014,14 +4103,20 @@ async function startServer() {
       }
     }
 
-    appendAuditLog({
-      actorId: req.authUser!.id,
-      actorEmail: req.authUser!.email,
-      actorRole: req.authUser!.role,
-      action: 'report.exported',
-      targetType: 'report',
-      targetId: type,
-      summary: `Exported ${type} CSV report (INR)`,
+    appendAuditLog(
+      {
+        actorId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        actorRole: req.authUser!.role,
+        action: 'report.exported',
+        targetType: 'report',
+        targetId: type,
+        summary: `Exported ${type} CSV report (INR)`,
+      },
+      { skipSave: true }
+    );
+    await persistStore().catch((err) => {
+      console.error('[VINOTH BOOKS] Failed persisting report export audit log:', err instanceof Error ? err.message : err);
     });
 
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
@@ -4032,6 +4127,22 @@ async function startServer() {
   // Unmatched API routes must return JSON 404 rather than HTML SPA fallback
   app.all('/api/*', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  // Global error handler for PersistenceError and unexpected API errors
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) return next(err);
+    if (err instanceof PersistenceError) {
+      return res.status(err.statusCode).json({
+        error: 'Persistent database is currently unavailable. Please retry shortly.',
+        code: 'PERSISTENCE_UNAVAILABLE',
+      });
+    }
+    if (req.path.startsWith('/api/')) {
+      console.error('[VINOTH BOOKS] Unhandled API error:', err);
+      return res.status(500).json({ error: 'Internal server error.' });
+    }
+    return next(err);
   });
 
   // =========================================================================
@@ -4051,9 +4162,34 @@ async function startServer() {
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`VINOTH BOOKS full-stack server running on http://localhost:${PORT}`);
   });
+
+  let shutdownStarted = false;
+  const handleShutdown = (signal: string) => {
+    if (shutdownStarted) return;
+    shutdownStarted = true;
+    console.log(`[VINOTH BOOKS] Received ${signal}. Stopping new requests and draining pending writes...`);
+    server.close(() => {
+      void shutdownStore(10_000).finally(() => {
+        console.log('[VINOTH BOOKS] Graceful shutdown complete.');
+        process.exit(0);
+      });
+    });
+    // Fallback exit guard in case keep-alive sockets hold server.close() open
+    const forceTimer = setTimeout(() => {
+      void shutdownStore(8_000).finally(() => {
+        process.exit(0);
+      });
+    }, 12_000);
+    if (typeof forceTimer.unref === 'function') {
+      forceTimer.unref();
+    }
+  };
+
+  process.once('SIGTERM', () => handleShutdown('SIGTERM'));
+  process.once('SIGINT', () => handleShutdown('SIGINT'));
 }
 
 void startServer();

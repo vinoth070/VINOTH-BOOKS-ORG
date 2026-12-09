@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   BarChart3,
   BookOpen,
   ChevronLeft,
   ChevronRight,
   CreditCard,
-  Database,
   ExternalLink,
   FileSpreadsheet,
   FolderTree,
@@ -20,6 +20,7 @@ import {
   Paintbrush,
   Plus,
   Receipt,
+  RefreshCw,
   Settings,
   Shield,
   Tag,
@@ -49,6 +50,15 @@ interface NavGroup {
   }>;
 }
 
+interface PersistenceHealth {
+  backend?: string;
+  durable: boolean;
+  hydratedFromRemote?: boolean;
+  startupFailed?: boolean;
+  lastError?: string;
+  lastSyncedAt?: string;
+}
+
 export function AdminPage() {
   const {
     user,
@@ -66,8 +76,28 @@ export function AdminPage() {
   const [pendingMembershipCount, setPendingMembershipCount] = useState(0);
   const [awaitingSupportCount, setAwaitingSupportCount] = useState(0);
   const [quickBookCreateSignal, setQuickBookCreateSignal] = useState(0);
+  const [persistenceHealth, setPersistenceHealth] = useState<PersistenceHealth | null>(null);
+  const [checkingHealth, setCheckingHealth] = useState(false);
 
   const isStaff = user && ['owner', 'admin', 'editor', 'support'].includes(user.role);
+
+  const checkPersistenceHealth = useCallback(async () => {
+    if (!isStaff) return;
+    setCheckingHealth(true);
+    try {
+      const response = await fetch('/api/health', { cache: 'no-store' });
+      const data = (await response.json().catch(() => null)) as {
+        persistence?: PersistenceHealth;
+      } | null;
+      if (data?.persistence) {
+        setPersistenceHealth(data.persistence);
+      }
+    } catch {
+      // Non-blocking
+    } finally {
+      setCheckingHealth(false);
+    }
+  }, [isStaff]);
 
   const loadPendingBadge = useCallback(async () => {
     if (!isStaff) return;
@@ -90,6 +120,15 @@ export function AdminPage() {
   useEffect(() => {
     void loadPendingBadge();
   }, [loadPendingBadge, adminSection, membershipUpdateTick, supportUpdateTick]);
+
+  useEffect(() => {
+    if (!isStaff) return;
+    void checkPersistenceHealth();
+    const timer = window.setInterval(() => {
+      void checkPersistenceHealth();
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [isStaff, checkPersistenceHealth, adminSection]);
 
   if (authLoading) {
     return (
@@ -439,6 +478,44 @@ export function AdminPage() {
 
         {/* Active Section Body */}
         <main className="mx-auto w-full max-w-7xl flex-1 p-4 sm:p-8">
+          {persistenceHealth &&
+            (!persistenceHealth.durable ||
+              Boolean(persistenceHealth.startupFailed) ||
+              Boolean(persistenceHealth.lastError)) && (
+              <div
+                role="alert"
+                className="mb-5 flex flex-wrap items-start justify-between gap-3 border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-900 dark:border-amber-400/35 dark:bg-amber-500/15 dark:text-amber-200"
+              >
+                <div className="flex min-w-0 items-start gap-2.5">
+                  <AlertTriangle size={16} className="mt-0.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <div className="min-w-0 space-y-0.5">
+                    <p className="font-semibold tracking-wide uppercase">
+                      {persistenceHealth.startupFailed
+                        ? 'Database Hydration Unavailable'
+                        : !persistenceHealth.durable
+                          ? 'Non-Durable Storage Mode'
+                          : 'Database Sync Warning'}
+                      {persistenceHealth.backend ? ` · ${persistenceHealth.backend}` : ''}
+                    </p>
+                    <p className="break-words opacity-90">
+                      {persistenceHealth.lastError
+                        ? persistenceHealth.lastError
+                        : 'Remote durable database storage is not active. Changes may not survive server restarts.'}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void checkPersistenceHealth()}
+                  disabled={checkingHealth}
+                  className="inline-flex shrink-0 items-center gap-1.5 border border-amber-600/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] font-semibold tracking-wider uppercase hover:bg-amber-500/20 disabled:opacity-60 dark:border-amber-400/40"
+                >
+                  <RefreshCw size={12} className={checkingHealth ? 'animate-spin' : ''} />
+                  {checkingHealth ? 'Checking' : 'Recheck'}
+                </button>
+              </div>
+            )}
+
           {(adminSection === 'overview' || adminSection === 'analytics') && (
             <AdminOverviewSection
               mode={adminSection}

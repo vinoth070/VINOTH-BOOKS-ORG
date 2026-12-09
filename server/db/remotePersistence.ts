@@ -8,9 +8,30 @@ export interface PersistenceStatus {
   dataDir: string;
   renderDetected: boolean;
   hydratedFromRemote: boolean;
+  startupFailed?: boolean;
+  pendingWrites?: number;
   lastSyncedAt?: string;
   lastError?: string;
 }
+
+export class RemotePersistenceError extends Error {
+  status?: number;
+  transient: boolean;
+  code?: string;
+
+  constructor(
+    message: string,
+    options: { status?: number; transient: boolean; code?: string }
+  ) {
+    super(message);
+    this.name = 'RemotePersistenceError';
+    this.status = options.status;
+    this.transient = options.transient;
+    this.code = options.code;
+  }
+}
+
+const REMOTE_REQUEST_TIMEOUT_MS = 12_000;
 
 interface ServiceAccountJson {
   client_email: string;
@@ -19,7 +40,129 @@ interface ServiceAccountJson {
   token_uri?: string;
 }
 
+const DEFAULT_SUPABASE_STATE_TABLE = 'vinoth_app_state';
+
 let cachedAccessToken: { token: string; expiresAt: number } | null = null;
+let cachedInlineSaRaw: string | undefined;
+let cachedInlineSaValue: ServiceAccountJson | null = null;
+let resolvedSupabaseTableOverride: string | null = null;
+
+function isTransientHttpStatus(status: number): boolean {
+  return status === 408 || status === 429 || status >= 500;
+}
+
+function isTransientError(err: unknown): boolean {
+  if (err instanceof RemotePersistenceError) {
+    return err.transient;
+  }
+  if (err instanceof SyntaxError) {
+    return false;
+  }
+  if (err instanceof Error) {
+    if (err.name === 'AbortError' || err.name === 'TimeoutError') return true;
+    const msg = err.message.toLowerCase();
+    if (
+      msg.includes('fetch failed') ||
+      msg.includes('network') ||
+      msg.includes('econnreset') ||
+      msg.includes('econnrefused') ||
+      msg.includes('etimedout') ||
+      msg.includes('enotfound') ||
+      msg.includes('socket') ||
+      msg.includes('timed out')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = REMOTE_REQUEST_TIMEOUT_MS
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new RemotePersistenceError(
+        `Remote persistence request timed out after ${timeoutMs}ms.`,
+        { transient: true, code: 'TIMEOUT' }
+      );
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new RemotePersistenceError(`Remote persistence network error: ${msg}`, {
+      transient: isTransientError(err),
+      code: 'NETWORK_ERROR',
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function extractErrorDetails(rawText: string): { summary: string; code?: string } {
+  const trimmed = rawText.trim();
+  if (!trimmed) return { summary: 'Empty response body' };
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      code?: string;
+      message?: string;
+      details?: string | null;
+      hint?: string | null;
+      error?: { message?: string; status?: string };
+    };
+    const parts: string[] = [];
+    if (parsed.code) parts.push(`[${parsed.code}]`);
+    if (parsed.message) parts.push(parsed.message);
+    else if (parsed.error?.message) parts.push(parsed.error.message);
+    if (parsed.hint) parts.push(`Hint: ${parsed.hint}`);
+    if (parsed.details) parts.push(`Details: ${parsed.details}`);
+    if (parts.length > 0) {
+      return {
+        summary: parts.join(' ').slice(0, 260),
+        code: parsed.code || parsed.error?.status,
+      };
+    }
+  } catch {
+    // Plain text response
+  }
+  return { summary: trimmed.slice(0, 220) };
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function withTransientRetry<T>(
+  operation: () => Promise<T>,
+  options: { maxAttempts: number; baseDelayMs: number; label: string }
+): Promise<T> {
+  const maxAttempts = Math.max(1, options.maxAttempts);
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return await operation();
+    } catch (err) {
+      lastError = err;
+      const shouldRetry = attempt < maxAttempts && isTransientError(err);
+      if (!shouldRetry) {
+        throw err;
+      }
+      const backoff = Math.min(4_000, options.baseDelayMs * Math.pow(2, attempt - 1));
+      const jitter = Math.floor(Math.random() * 120);
+      const waitMs = backoff + jitter;
+      console.warn(
+        `[VINOTH BOOKS] Transient error during ${options.label} (attempt ${attempt}/${maxAttempts}), retrying in ${waitMs}ms:`,
+        err instanceof Error ? err.message : String(err)
+      );
+      await sleep(waitMs);
+    }
+  }
+  throw lastError;
+}
 
 function readFirebaseConfig(): { projectId?: string; firestoreDatabaseId?: string } {
   try {
@@ -39,16 +182,31 @@ function readFirebaseConfig(): { projectId?: string; firestoreDatabaseId?: strin
 function loadServiceAccount(): ServiceAccountJson | null {
   const inlineJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
   if (inlineJson) {
-    try {
-      const parsed = JSON.parse(inlineJson) as ServiceAccountJson;
-      if (parsed.client_email && parsed.private_key) {
-        return {
-          ...parsed,
-          private_key: parsed.private_key.replace(/\\n/g, '\n'),
-        };
+    if (cachedInlineSaRaw === inlineJson) {
+      if (cachedInlineSaValue) return cachedInlineSaValue;
+    } else {
+      cachedInlineSaRaw = inlineJson;
+      cachedInlineSaValue = null;
+      if (inlineJson.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(inlineJson) as ServiceAccountJson;
+          if (parsed.client_email && parsed.private_key) {
+            cachedInlineSaValue = {
+              ...parsed,
+              private_key: parsed.private_key.replace(/\\n/g, '\n'),
+            };
+            return cachedInlineSaValue;
+          }
+        } catch {
+          console.warn(
+            '[VINOTH BOOKS] Ignoring malformed FIREBASE_SERVICE_ACCOUNT_JSON; expected a valid JSON service account object.'
+          );
+        }
+      } else {
+        console.warn(
+          '[VINOTH BOOKS] Ignoring FIREBASE_SERVICE_ACCOUNT_JSON because it is not a JSON service account object.'
+        );
       }
-    } catch (err) {
-      console.error('[VINOTH BOOKS] Invalid FIREBASE_SERVICE_ACCOUNT_JSON:', err);
     }
   }
 
@@ -93,7 +251,7 @@ async function getGoogleAccessToken(sa: ServiceAccountJson): Promise<string> {
   const signature = signer.sign(sa.private_key, 'base64url');
   const assertion = `${header}.${claim}.${signature}`;
 
-  const resp = await fetch(tokenUri, {
+  const resp = await fetchWithTimeout(tokenUri, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
@@ -104,12 +262,18 @@ async function getGoogleAccessToken(sa: ServiceAccountJson): Promise<string> {
 
   if (!resp.ok) {
     const text = await resp.text();
-    throw new Error(`Google OAuth token exchange failed (${resp.status}): ${text.slice(0, 200)}`);
+    const { summary, code } = extractErrorDetails(text);
+    throw new RemotePersistenceError(
+      `Google OAuth token exchange failed (${resp.status}): ${summary}`,
+      { status: resp.status, transient: isTransientHttpStatus(resp.status), code }
+    );
   }
 
   const data = (await resp.json()) as { access_token?: string; expires_in?: number };
   if (!data.access_token) {
-    throw new Error('Google OAuth response did not include an access_token.');
+    throw new RemotePersistenceError('Google OAuth response did not include an access_token.', {
+      transient: false,
+    });
   }
 
   cachedAccessToken = {
@@ -131,7 +295,10 @@ function getFirestoreDocumentUrl(sa: ServiceAccountJson): string {
     fbCfg.firestoreDatabaseId ||
     '(default)';
   if (!projectId) {
-    throw new Error('Firebase projectId could not be resolved for Firestore persistence.');
+    throw new RemotePersistenceError(
+      'Firebase projectId could not be resolved for Firestore persistence.',
+      { transient: false }
+    );
   }
   return `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/serverState/vinoth_books_store`;
 }
@@ -140,7 +307,8 @@ function getSupabaseServerConfig(): { url: string; serviceRoleKey: string; table
   const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim().replace(/\/+$/, '');
   const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
   if (!url || !serviceRoleKey) return null;
-  const table = (process.env.SUPABASE_STATE_TABLE || 'vinoth_app_state').trim();
+  const configuredTable = (process.env.SUPABASE_STATE_TABLE || DEFAULT_SUPABASE_STATE_TABLE).trim();
+  const table = resolvedSupabaseTableOverride || configuredTable || DEFAULT_SUPABASE_STATE_TABLE;
   return { url, serviceRoleKey, table };
 }
 
@@ -150,109 +318,221 @@ export function detectConfiguredRemoteBackend(): 'firestore' | 'supabase' | null
   return null;
 }
 
-export async function readRemoteSnapshot(): Promise<{ found: boolean; json?: string }> {
+export async function readRemoteSnapshot(options?: {
+  maxAttempts?: number;
+  baseDelayMs?: number;
+}): Promise<{ found: boolean; json?: string }> {
+  const maxAttempts = options?.maxAttempts ?? 3;
+  const baseDelayMs = options?.baseDelayMs ?? 400;
+
   const sa = loadServiceAccount();
   if (sa) {
-    const token = await getGoogleAccessToken(sa);
-    const url = getFirestoreDocumentUrl(sa);
-    const resp = await fetch(url, {
-      method: 'GET',
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    if (resp.status === 404) {
-      return { found: false };
-    }
-    if (!resp.ok) {
-      const text = await resp.text();
-      throw new Error(`Firestore read failed (${resp.status}): ${text.slice(0, 220)}`);
-    }
-    const doc = (await resp.json()) as {
-      fields?: {
-        payload?: { stringValue?: string };
-      };
-    };
-    const payload = doc.fields?.payload?.stringValue;
-    if (!payload) {
-      return { found: false };
-    }
-    return { found: true, json: payload };
+    return withTransientRetry(
+      async () => {
+        const token = await getGoogleAccessToken(sa);
+        const url = getFirestoreDocumentUrl(sa);
+        const resp = await fetchWithTimeout(url, {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (resp.status === 404) {
+          return { found: false };
+        }
+        if (!resp.ok) {
+          const text = await resp.text();
+          const { summary, code } = extractErrorDetails(text);
+          throw new RemotePersistenceError(`Firestore read failed (${resp.status}): ${summary}`, {
+            status: resp.status,
+            transient: isTransientHttpStatus(resp.status),
+            code,
+          });
+        }
+        const doc = (await resp.json()) as {
+          fields?: {
+            payload?: { stringValue?: string };
+          };
+        };
+        const payload = doc.fields?.payload?.stringValue;
+        if (!payload) {
+          throw new RemotePersistenceError(
+            'Firestore state document exists but has an empty payload.',
+            { transient: false, code: 'EMPTY_PAYLOAD' }
+          );
+        }
+        return { found: true, json: payload };
+      },
+      { maxAttempts, baseDelayMs, label: 'Firestore state read' }
+    );
   }
 
   const sb = getSupabaseServerConfig();
   if (sb) {
-    const resp = await fetch(
-      `${sb.url}/rest/v1/${encodeURIComponent(sb.table)}?id=eq.primary&select=payload`,
-      {
-        method: 'GET',
-        headers: {
-          apikey: sb.serviceRoleKey,
-          Authorization: `Bearer ${sb.serviceRoleKey}`,
-          Accept: 'application/json',
-        },
-      }
+    return withTransientRetry(
+      async () => {
+        const fetchTableRow = (tableName: string) =>
+          fetchWithTimeout(
+            `${sb.url}/rest/v1/${encodeURIComponent(tableName)}?id=eq.primary&select=payload`,
+            {
+              method: 'GET',
+              headers: {
+                apikey: sb.serviceRoleKey,
+                Authorization: `Bearer ${sb.serviceRoleKey}`,
+                Accept: 'application/json',
+              },
+            }
+          );
+
+        let resp = await fetchTableRow(sb.table);
+        if (!resp.ok) {
+          const text = await resp.text();
+          const { summary, code } = extractErrorDetails(text);
+          if (
+            resp.status === 404 &&
+            code === 'PGRST205' &&
+            sb.table !== DEFAULT_SUPABASE_STATE_TABLE
+          ) {
+            console.warn(
+              `[VINOTH BOOKS] Configured SUPABASE_STATE_TABLE "${sb.table}" was not found (PGRST205); checking canonical table "${DEFAULT_SUPABASE_STATE_TABLE}".`
+            );
+            const fallbackResp = await fetchTableRow(DEFAULT_SUPABASE_STATE_TABLE);
+            if (fallbackResp.ok) {
+              resolvedSupabaseTableOverride = DEFAULT_SUPABASE_STATE_TABLE;
+              resp = fallbackResp;
+            } else {
+              const fbText = await fallbackResp.text();
+              const fbErr = extractErrorDetails(fbText);
+              throw new RemotePersistenceError(
+                `Supabase state read failed (${fallbackResp.status}): ${fbErr.summary}`,
+                {
+                  status: fallbackResp.status,
+                  transient: isTransientHttpStatus(fallbackResp.status),
+                  code: fbErr.code,
+                }
+              );
+            }
+          } else {
+            throw new RemotePersistenceError(
+              `Supabase state read failed (${resp.status}): ${summary}`,
+              {
+                status: resp.status,
+                transient: isTransientHttpStatus(resp.status),
+                code,
+              }
+            );
+          }
+        }
+        const rows = (await resp.json()) as Array<{ payload?: unknown }>;
+        if (!Array.isArray(rows)) {
+          throw new RemotePersistenceError(
+            'Supabase state read returned a non-array response.',
+            { transient: false, code: 'INVALID_RESPONSE' }
+          );
+        }
+        if (rows.length === 0) {
+          return { found: false };
+        }
+        if (rows[0]?.payload === null || rows[0]?.payload === undefined || rows[0]?.payload === '') {
+          throw new RemotePersistenceError(
+            "Supabase state row 'primary' exists but has an empty payload. Refusing to overwrite with defaults.",
+            { transient: false, code: 'EMPTY_PAYLOAD' }
+          );
+        }
+        const payload =
+          typeof rows[0].payload === 'string'
+            ? rows[0].payload
+            : JSON.stringify(rows[0].payload);
+        return { found: true, json: payload };
+      },
+      { maxAttempts, baseDelayMs, label: 'Supabase state read' }
     );
-    if (!resp.ok) {
-      const text = await resp.text();
-      throw new Error(`Supabase state read failed (${resp.status}): ${text.slice(0, 220)}`);
-    }
-    const rows = (await resp.json()) as Array<{ payload?: unknown }>;
-    if (!Array.isArray(rows) || rows.length === 0 || !rows[0]?.payload) {
-      return { found: false };
-    }
-    const payload =
-      typeof rows[0].payload === 'string'
-        ? rows[0].payload
-        : JSON.stringify(rows[0].payload);
-    return { found: true, json: payload };
   }
 
   return { found: false };
 }
 
-export async function writeRemoteSnapshot(jsonPayload: string): Promise<void> {
+export async function writeRemoteSnapshot(
+  jsonPayload: string,
+  options?: { maxAttempts?: number; baseDelayMs?: number }
+): Promise<void> {
+  const maxAttempts = options?.maxAttempts ?? 3;
+  const baseDelayMs = options?.baseDelayMs ?? 300;
+
   const sa = loadServiceAccount();
   if (sa) {
-    const token = await getGoogleAccessToken(sa);
-    const url = getFirestoreDocumentUrl(sa);
-    const resp = await fetch(url, {
-      method: 'PATCH',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
+    await withTransientRetry(
+      async () => {
+        const token = await getGoogleAccessToken(sa);
+        const url = getFirestoreDocumentUrl(sa);
+        const resp = await fetchWithTimeout(url, {
+          method: 'PATCH',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            fields: {
+              payload: { stringValue: jsonPayload },
+              updatedAt: { stringValue: new Date().toISOString() },
+            },
+          }),
+        });
+        if (!resp.ok) {
+          const text = await resp.text();
+          const { summary, code } = extractErrorDetails(text);
+          throw new RemotePersistenceError(`Firestore save failed (${resp.status}): ${summary}`, {
+            status: resp.status,
+            transient: isTransientHttpStatus(resp.status),
+            code,
+          });
+        }
       },
-      body: JSON.stringify({
-        fields: {
-          payload: { stringValue: jsonPayload },
-          updatedAt: { stringValue: new Date().toISOString() },
-        },
-      }),
-    });
-    if (!resp.ok) {
-      const text = await resp.text();
-      throw new Error(`Firestore save failed (${resp.status}): ${text.slice(0, 220)}`);
-    }
+      { maxAttempts, baseDelayMs, label: 'Firestore state save' }
+    );
     return;
   }
 
   const sb = getSupabaseServerConfig();
   if (sb) {
-    const resp = await fetch(`${sb.url}/rest/v1/${encodeURIComponent(sb.table)}`, {
-      method: 'POST',
-      headers: {
-        apikey: sb.serviceRoleKey,
-        Authorization: `Bearer ${sb.serviceRoleKey}`,
-        'Content-Type': 'application/json',
-        Prefer: 'resolution=merge-duplicates,return=minimal',
-      },
-      body: JSON.stringify({
-        id: 'primary',
-        payload: JSON.parse(jsonPayload),
-        updated_at: new Date().toISOString(),
-      }),
-    });
-    if (!resp.ok) {
-      const text = await resp.text();
-      throw new Error(`Supabase save failed (${resp.status}): ${text.slice(0, 220)}`);
+    let parsedPayload: unknown;
+    try {
+      parsedPayload = JSON.parse(jsonPayload);
+    } catch (err) {
+      throw new RemotePersistenceError(
+        `Invalid JSON payload for Supabase save: ${err instanceof Error ? err.message : String(err)}`,
+        { transient: false, code: 'INVALID_JSON' }
+      );
     }
+
+    await withTransientRetry(
+      async () => {
+        const resp = await fetchWithTimeout(
+          `${sb.url}/rest/v1/${encodeURIComponent(sb.table)}?on_conflict=id`,
+          {
+            method: 'POST',
+            headers: {
+              apikey: sb.serviceRoleKey,
+              Authorization: `Bearer ${sb.serviceRoleKey}`,
+              'Content-Type': 'application/json',
+              Prefer: 'resolution=merge-duplicates,return=minimal',
+            },
+            body: JSON.stringify({
+              id: 'primary',
+              payload: parsedPayload,
+              updated_at: new Date().toISOString(),
+            }),
+          }
+        );
+        if (!resp.ok) {
+          const text = await resp.text();
+          const { summary, code } = extractErrorDetails(text);
+          throw new RemotePersistenceError(`Supabase save failed (${resp.status}): ${summary}`, {
+            status: resp.status,
+            transient: isTransientHttpStatus(resp.status),
+            code,
+          });
+        }
+      },
+      { maxAttempts, baseDelayMs, label: 'Supabase state save' }
+    );
   }
 }

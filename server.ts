@@ -17,6 +17,12 @@ import type {
   UserRole,
 } from './src/types/index.js';
 import {
+  DEFAULT_INTRO_SETTINGS,
+  isSafeIntroAudioUrl,
+  isSafeIntroLogoUrl,
+  sanitizeIntroSettings,
+} from './src/utils/introSettings.js';
+import {
   PROTECTED_EBOOKS_DIR,
   PersistenceError,
   STORAGE_QUOTA_BYTES,
@@ -220,6 +226,12 @@ function enforceCookieCsrf(req: AuthRequest, res: Response, next: NextFunction) 
 function requireAuth(req: AuthRequest, res: Response, next: NextFunction) {
   if (!req.authUser) {
     return res.status(401).json({ error: 'Authentication required. Please sign in to continue.' });
+  }
+  if (req.authUser.status === 'deletion_requested') {
+    return res.status(403).json({
+      error: 'This account has been closed per your account deletion request.',
+      accountStatus: 'deletion_requested',
+    });
   }
   if (req.authUser.status === 'suspended' || req.authUser.membershipStatus === 'suspended') {
     return res.status(403).json({
@@ -787,6 +799,14 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.set('etag', false);
 
+  // Baseline iframe-safe HTTP security headers
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
+
   // Capture raw body for Razorpay webhook HMAC-SHA256 verification
   app.use(
     express.json({
@@ -1153,6 +1173,11 @@ async function startServer() {
     if (!user.passwordHash || !verifyPassword(parsed.data.password, user.passwordHash)) {
       return res.status(401).json({ error: 'Invalid email or password.' });
     }
+    if (user.status === 'deletion_requested') {
+      return res.status(403).json({
+        error: 'This account has been closed per an account deletion request. Contact editorial@vinothbooks.com if you need assistance.',
+      });
+    }
     if (user.status === 'suspended' || user.membershipStatus === 'suspended') {
       return res.status(403).json({
         error: 'Your account access is currently restricted. Contact editorial support for assistance.',
@@ -1287,6 +1312,11 @@ async function startServer() {
       };
       store.users.push(user);
     } else {
+      if (user.status === 'deletion_requested') {
+        return res.status(403).json({
+          error: 'This account has been closed per an account deletion request.',
+        });
+      }
       if (user.status === 'suspended' || user.membershipStatus === 'suspended') {
         return res.status(403).json({
           error: 'This account is currently restricted.',
@@ -1400,8 +1430,10 @@ async function startServer() {
     if (parsed.data.name) user.name = sanitizeText(parsed.data.name);
     if (parsed.data.phone !== undefined) user.phone = sanitizeText(parsed.data.phone);
     if (parsed.data.avatarUrl !== undefined) {
-      if (parsed.data.avatarUrl && !parsed.data.avatarUrl.startsWith('/uploads/public/') && !parsed.data.avatarUrl.startsWith('https://')) {
-        return res.status(400).json({ error: 'Avatar URL must be a valid uploaded asset or HTTPS URL.' });
+      if (parsed.data.avatarUrl && !isSafeIntroLogoUrl(parsed.data.avatarUrl)) {
+        return res.status(400).json({
+          error: 'Avatar URL must be a safe public HTTPS image URL (no private hosts or SVG) or a /uploads/public/ raster path.',
+        });
       }
       user.avatarUrl = parsed.data.avatarUrl;
     }
@@ -1426,6 +1458,151 @@ async function startServer() {
     user.passwordHash = hashPassword(parsed.data.newPassword);
     if (!(await persistOrFail(res, 'change password'))) return;
     return res.json({ message: 'Password changed successfully.' });
+  });
+
+  // In-App Authenticated Account Deletion (Google Play Account Deletion Policy compliant)
+  app.post('/api/auth/delete-account', requireAuth, rateLimit(5, 15 * 60_000), async (req: AuthRequest, res: Response) => {
+    const schema = z.object({
+      confirmEmail: z.string().trim().email(),
+      currentPassword: z.string().max(128).optional(),
+      reason: z.string().trim().max(400).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Enter your account email to confirm deletion.' });
+    }
+    const user = req.authUser!;
+    if (user.role === 'owner' || user.role === 'admin') {
+      return res.status(403).json({
+        error: 'Owner and Admin accounts cannot be self-deleted to prevent accidental store lockout. Transfer administrative ownership first.',
+      });
+    }
+    if (parsed.data.confirmEmail.toLowerCase() !== user.email.toLowerCase()) {
+      return res.status(400).json({ error: 'Confirmation email does not match your signed-in account.' });
+    }
+    if (user.passwordHash) {
+      if (!parsed.data.currentPassword || !verifyPassword(parsed.data.currentPassword, user.passwordHash)) {
+        return res.status(400).json({ error: 'Current password is required and must match your account.' });
+      }
+    }
+
+    const store = getStore();
+    const now = new Date().toISOString();
+    const prevUserSnapshot = { ...user };
+    const prevWishlists = [...store.wishlists];
+    const prevFavorites = [...store.favorites];
+    const prevProgress = [...store.readingProgress];
+    const prevMembershipRequests = [...store.membershipRequests];
+    const prevDeletionRequests = [...(store.accountDeletionRequests || [])];
+    const prevAuditLogs = [...store.auditLogs];
+
+    // Remove eligible personal preference & activity data; preserve financial orders/payments required for tax & accounting compliance
+    store.wishlists = store.wishlists.filter((w) => w.userId !== user.id);
+    store.favorites = store.favorites.filter((f) => f.userId !== user.id);
+    store.readingProgress = store.readingProgress.filter((rp) => rp.userId !== user.id);
+    store.membershipRequests = store.membershipRequests.filter((m) => m.userId !== user.id);
+
+    user.status = 'deletion_requested';
+    user.phone = undefined;
+    user.avatarUrl = undefined;
+    user.passwordHash = undefined;
+    user.resetCode = undefined;
+    user.resetCodeExpiresAt = undefined;
+    user.emailVerificationCode = undefined;
+    user.supportNotes = undefined;
+    user.lastActiveAt = now;
+
+    if (!store.accountDeletionRequests) {
+      store.accountDeletionRequests = [];
+    }
+    store.accountDeletionRequests.unshift({
+      id: generateId('del'),
+      userId: user.id,
+      email: user.email,
+      source: 'in_app',
+      reason: parsed.data.reason ? sanitizeText(parsed.data.reason) : undefined,
+      status: 'completed',
+      requestedAt: now,
+      completedAt: now,
+    });
+    if (store.accountDeletionRequests.length > 500) {
+      store.accountDeletionRequests = store.accountDeletionRequests.slice(0, 500);
+    }
+
+    appendAuditLog(
+      {
+        actorId: user.id,
+        actorEmail: user.email,
+        actorRole: user.role,
+        action: 'account.deleted_self',
+        targetType: 'member',
+        targetId: user.id,
+        summary: `Reader completed self-service account deletion (${user.email}); personal preferences erased, legal order ledger retained.`,
+      },
+      { skipSave: true }
+    );
+
+    if (!(await persistOrFail(res, 'complete account deletion'))) {
+      Object.assign(user, prevUserSnapshot);
+      store.wishlists = prevWishlists;
+      store.favorites = prevFavorites;
+      store.readingProgress = prevProgress;
+      store.membershipRequests = prevMembershipRequests;
+      store.accountDeletionRequests = prevDeletionRequests;
+      store.auditLogs = prevAuditLogs;
+      return;
+    }
+
+    clearSessionCookie(req, res);
+    return res.json({
+      ok: true,
+      message:
+        'Your VINOTH BOOKS account has been closed and your personal profile, wishlist, favorites, and reading progress have been erased. Essential billing receipts remain retained solely as required for tax and accounting compliance.',
+    });
+  });
+
+  // Public Web Account Deletion Request (Google Play external deletion URL — no login/reinstall required)
+  app.post('/api/public/account-deletion-request', rateLimit(5, 15 * 60_000), async (req: Request, res: Response) => {
+    const schema = z.object({
+      email: z.string().trim().email().max(160),
+      reason: z.string().trim().max(400).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Please provide a valid email address.' });
+    }
+
+    const store = getStore();
+    const normalizedEmail = parsed.data.email.toLowerCase();
+    const now = new Date().toISOString();
+    const prevDeletionRequests = [...(store.accountDeletionRequests || [])];
+
+    if (!store.accountDeletionRequests) {
+      store.accountDeletionRequests = [];
+    }
+    store.accountDeletionRequests.unshift({
+      id: generateId('del'),
+      email: normalizedEmail,
+      source: 'web_form',
+      reason: parsed.data.reason ? sanitizeText(parsed.data.reason) : undefined,
+      status: 'pending_verification',
+      requestedAt: now,
+    });
+    if (store.accountDeletionRequests.length > 500) {
+      store.accountDeletionRequests = store.accountDeletionRequests.slice(0, 500);
+    }
+
+    if (!(await persistOrFail(res, 'record account deletion request'))) {
+      store.accountDeletionRequests = prevDeletionRequests;
+      return;
+    }
+
+    // Intentionally non-enumerating response so account existence is never leaked
+    return res.status(202).json({
+      ok: true,
+      message:
+        'Your account deletion request has been logged. If an account is associated with that email, our team will verify ownership and complete deletion within 7 business days (retaining only legally required tax/billing ledger entries).',
+    });
   });
 
   // =========================================================================
@@ -3747,6 +3924,188 @@ async function startServer() {
     if (!(await persistOrFail(res, 'update homepage'))) return;
     broadcastPublicUpdate('homepage');
     return res.json({ homepage: store.homepage });
+  });
+
+  // =========================================================================
+  // CINEMATIC INTRO STUDIO (ISOLATED DRAFT / PUBLISH / RESTORE ENDPOINTS)
+  // =========================================================================
+  function validateIntroUrls(body: unknown): string | null {
+    if (!body || typeof body !== 'object') return null;
+    const raw = body as Record<string, unknown>;
+    const rawLogo = raw.logo && typeof raw.logo === 'object' ? (raw.logo as Record<string, unknown>) : null;
+    if (rawLogo && rawLogo.customLogoUrl !== undefined) {
+      if (typeof rawLogo.customLogoUrl !== 'string') {
+        return 'Custom logo URL must be a string.';
+      }
+      if (rawLogo.customLogoUrl.trim() && !isSafeIntroLogoUrl(rawLogo.customLogoUrl)) {
+        return 'Custom logo URL must be a safe public HTTPS URL (no private hosts or credentials) or a /uploads/public/ PNG/JPG/WEBP/AVIF path.';
+      }
+    }
+    const rawMusic = raw.music && typeof raw.music === 'object' ? (raw.music as Record<string, unknown>) : null;
+    if (rawMusic && rawMusic.audioUrl !== undefined) {
+      if (typeof rawMusic.audioUrl !== 'string') {
+        return 'Intro music URL must be a string.';
+      }
+      if (rawMusic.audioUrl.trim() && !isSafeIntroAudioUrl(rawMusic.audioUrl)) {
+        return 'Intro music URL must be the built-in default track or a safe public HTTPS link ending in .mp3, .ogg, or .wav (no private hosts or credentials).';
+      }
+    }
+    return null;
+  }
+
+  function computeIntroStatus(published: typeof DEFAULT_INTRO_SETTINGS, draft: typeof DEFAULT_INTRO_SETTINGS | null) {
+    if (draft) return 'draft' as const;
+    if (!published.enabled) return 'disabled' as const;
+    return 'published' as const;
+  }
+
+  app.get('/api/admin/intro-settings', requireRoles('owner', 'admin', 'editor'), (_req, res) => {
+    const store = getStore();
+    const published = store.settings.introSettings || { ...DEFAULT_INTRO_SETTINGS };
+    const draft = store.introSettingsDraft || null;
+    return res.json({
+      published,
+      draft,
+      defaults: DEFAULT_INTRO_SETTINGS,
+      status: computeIntroStatus(published, draft),
+      audioStorageMode: 'local_default_or_external_https_url',
+    });
+  });
+
+  app.put('/api/admin/intro-settings/draft', requireRoles('owner', 'admin', 'editor'), async (req: AuthRequest, res: Response) => {
+    const urlError = validateIntroUrls(req.body);
+    if (urlError) {
+      return res.status(400).json({ error: urlError });
+    }
+    const store = getStore();
+    const prevDraft = store.introSettingsDraft;
+    const base = store.introSettingsDraft || store.settings.introSettings || DEFAULT_INTRO_SETTINGS;
+    const sanitized = sanitizeIntroSettings(req.body, base, req.authUser!.email);
+    store.introSettingsDraft = sanitized;
+    if (!(await persistOrFail(res, 'save intro draft'))) {
+      store.introSettingsDraft = prevDraft;
+      return;
+    }
+    const published = store.settings.introSettings || { ...DEFAULT_INTRO_SETTINGS };
+    return res.json({
+      published,
+      draft: store.introSettingsDraft,
+      status: computeIntroStatus(published, store.introSettingsDraft),
+      message: 'Intro draft saved (not yet live to visitors).',
+    });
+  });
+
+  app.delete('/api/admin/intro-settings/draft', requireRoles('owner', 'admin'), async (_req: AuthRequest, res: Response) => {
+    const store = getStore();
+    const prevDraft = store.introSettingsDraft;
+    store.introSettingsDraft = undefined;
+    if (!(await persistOrFail(res, 'discard intro draft'))) {
+      store.introSettingsDraft = prevDraft;
+      return;
+    }
+    const published = store.settings.introSettings || { ...DEFAULT_INTRO_SETTINGS };
+    return res.json({
+      published,
+      draft: null,
+      status: computeIntroStatus(published, null),
+      message: 'Unpublished intro draft discarded.',
+    });
+  });
+
+  app.post('/api/admin/intro-settings/publish', requireRoles('owner', 'admin'), async (req: AuthRequest, res: Response) => {
+    const store = getStore();
+    const currentPublished = store.settings.introSettings || DEFAULT_INTRO_SETTINGS;
+    const base = store.introSettingsDraft || currentPublished;
+    const hasBody = Boolean(req.body && typeof req.body === 'object' && Object.keys(req.body).length > 0);
+    const candidatePayload = hasBody ? req.body : base;
+    const urlError = validateIntroUrls(candidatePayload);
+    if (urlError) {
+      return res.status(400).json({ error: urlError });
+    }
+
+    const prevIntroSettings = store.settings.introSettings;
+    const prevSettingsUpdatedAt = store.settings.updatedAt;
+    const prevDraft = store.introSettingsDraft;
+    const prevAuditLogs = [...store.auditLogs];
+
+    const nextPublished = hasBody
+      ? sanitizeIntroSettings(req.body, base, req.authUser!.email)
+      : sanitizeIntroSettings(base, currentPublished, req.authUser!.email);
+
+    store.settings.introSettings = nextPublished;
+    store.settings.updatedAt = new Date().toISOString();
+    store.introSettingsDraft = undefined;
+
+    appendAuditLog(
+      {
+        actorId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        actorRole: req.authUser!.role,
+        action: 'intro.published',
+        targetType: 'settings',
+        targetId: 'intro',
+        summary: nextPublished.enabled
+          ? `Published Cinematic Intro (${nextPublished.background.preset}, ${nextPublished.timing.totalDurationSec}s)`
+          : 'Published Cinematic Intro settings (intro disabled)',
+      },
+      { skipSave: true }
+    );
+    if (!(await persistOrFail(res, 'publish intro settings'))) {
+      store.settings.introSettings = prevIntroSettings;
+      store.settings.updatedAt = prevSettingsUpdatedAt;
+      store.introSettingsDraft = prevDraft;
+      store.auditLogs = prevAuditLogs;
+      return;
+    }
+    broadcastPublicUpdate('settings');
+
+    return res.json({
+      published: store.settings.introSettings,
+      draft: null,
+      status: computeIntroStatus(store.settings.introSettings, null),
+      message: 'Cinematic intro settings published live.',
+    });
+  });
+
+  app.post('/api/admin/intro-settings/restore-defaults', requireRoles('owner', 'admin'), async (req: AuthRequest, res: Response) => {
+    const store = getStore();
+    const prevIntroSettings = store.settings.introSettings;
+    const prevSettingsUpdatedAt = store.settings.updatedAt;
+    const prevDraft = store.introSettingsDraft;
+    const prevAuditLogs = [...store.auditLogs];
+
+    const restored = sanitizeIntroSettings(DEFAULT_INTRO_SETTINGS, DEFAULT_INTRO_SETTINGS, req.authUser!.email);
+    store.settings.introSettings = restored;
+    store.settings.updatedAt = new Date().toISOString();
+    store.introSettingsDraft = undefined;
+
+    appendAuditLog(
+      {
+        actorId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        actorRole: req.authUser!.role,
+        action: 'intro.restored_defaults',
+        targetType: 'settings',
+        targetId: 'intro',
+        summary: 'Restored Cinematic Intro settings to factory defaults',
+      },
+      { skipSave: true }
+    );
+    if (!(await persistOrFail(res, 'restore default intro settings'))) {
+      store.settings.introSettings = prevIntroSettings;
+      store.settings.updatedAt = prevSettingsUpdatedAt;
+      store.introSettingsDraft = prevDraft;
+      store.auditLogs = prevAuditLogs;
+      return;
+    }
+    broadcastPublicUpdate('settings');
+
+    return res.json({
+      published: store.settings.introSettings,
+      draft: null,
+      status: computeIntroStatus(store.settings.introSettings, null),
+      message: 'Cinematic intro restored to default settings.',
+    });
   });
 
   // Announcements

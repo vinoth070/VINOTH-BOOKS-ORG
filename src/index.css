@@ -17,6 +17,7 @@
   --border: rgba(33, 28, 25, 0.14);
   --border-strong: rgba(33, 28, 25, 0.24);
   --shadow: 0 20px 60px rgba(30, 20, 15, 0.1);
+  --shadow-md: 0 14px 34px rgba(30, 20, 15, 0.14);
   --shadow-sm: 0 4px 16px rgba(30, 20, 15, 0.06);
   --book-shadow: rgba(28, 20, 14, 0.28);
   --paper-edge: #EFE9DD;
@@ -52,6 +53,7 @@
   --border: rgba(237, 230, 220, 0.13);
   --border-strong: rgba(237, 230, 220, 0.24);
   --shadow: 0 24px 64px rgba(0, 0, 0, 0.48);
+  --shadow-md: 0 16px 38px rgba(0, 0, 0, 0.46);
   --shadow-sm: 0 6px 20px rgba(0, 0, 0, 0.32);
   --book-shadow: rgba(0, 0, 0, 0.62);
   --paper-edge: #D5CCB9;
@@ -452,11 +454,60 @@
    CINEMATIC BRAND INTRO OVERLAY (ISOLATED PRESENTATION LAYER)
    ========================================================= */
 .vinoth-intro-stage {
+  --intro-darkness: 0.96;
+  --intro-ambient-glow: 1;
+  --intro-bg-sweep: 1;
+  --intro-logo-dur: 800ms;
+  --intro-logo-scale: 1;
+  --intro-logo-glow: 1;
+  --intro-logo-sweep: 1;
+  --intro-title-dur: 1050ms;
+  --intro-title-scale: 1;
+  --intro-title-tracking: 0.02em;
+  --intro-gold-intensity: 1;
+  --intro-text-glow: 1;
+  --intro-exit-dur: 850ms;
+  --intro-tr-dur: 900ms;
+  --intro-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --intro-zoom: 1.075;
+  --intro-blur: 0px;
+
   background:
     radial-gradient(ellipse 68% 58% at 50% 46%, #130f0a 0%, #080706 54%, #030303 100%);
   opacity: 1;
-  transition: opacity 820ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition:
+    opacity var(--intro-exit-dur) var(--intro-ease),
+    filter var(--intro-exit-dur) var(--intro-ease);
   will-change: opacity;
+}
+
+.vinoth-intro-stage::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: rgba(2, 2, 2, calc(max(0, (var(--intro-darkness) - 0.6) * 0.48)));
+}
+
+/* Curated Luxury Background Presets */
+.vinoth-intro-preset--obsidian_gold {
+  background:
+    radial-gradient(ellipse 68% 58% at 50% 46%, #130f0a 0%, #080706 54%, #030303 100%);
+}
+
+.vinoth-intro-preset--midnight_gold {
+  background:
+    radial-gradient(ellipse 72% 60% at 50% 44%, #10192b 0%, #070c17 52%, #03050a 100%);
+}
+
+.vinoth-intro-preset--royal_black {
+  background:
+    radial-gradient(ellipse 66% 56% at 50% 46%, #141008 0%, #050403 56%, #000000 100%);
+}
+
+.vinoth-intro-preset--minimal_luxury {
+  background:
+    radial-gradient(ellipse 62% 54% at 50% 48%, #161411 0%, #0d0c0b 58%, #070606 100%);
 }
 
 .vinoth-intro-stage--exit {
@@ -486,17 +537,43 @@
   will-change: transform, opacity;
 }
 
+.vinoth-intro-preset--midnight_gold .vinoth-intro-ambient {
+  background:
+    radial-gradient(
+      ellipse 46% 40% at 50% 44%,
+      rgba(232, 186, 92, 0.24) 0%,
+      rgba(68, 102, 168, 0.14) 44%,
+      transparent 74%
+    );
+}
+
 .vinoth-intro-ambient--lit {
-  opacity: 0.92;
+  opacity: min(1, calc(0.92 * var(--intro-ambient-glow)));
   transform: scale(1);
 }
 
 .vinoth-intro-ambient--expand {
-  opacity: 1;
+  opacity: min(1, calc(1 * var(--intro-ambient-glow)));
   transform: scale(1.65);
   transition:
-    opacity 750ms ease-out,
-    transform 880ms cubic-bezier(0.16, 1, 0.3, 1);
+    opacity var(--intro-exit-dur) ease-out,
+    transform var(--intro-tr-dur) var(--intro-ease);
+}
+
+.vinoth-intro-stage-sweep {
+  background: linear-gradient(
+    118deg,
+    transparent 34%,
+    rgba(240, 202, 122, calc(0.065 * var(--intro-bg-sweep))) 50%,
+    transparent 66%
+  );
+  transform: translate3d(-110%, 0, 0);
+  opacity: 0;
+  will-change: transform, opacity;
+}
+
+.vinoth-intro-stage-sweep--active {
+  animation: vinoth-intro-stage-sweep-anim 2400ms var(--intro-ease) 160ms 1 forwards;
 }
 
 .vinoth-intro-portal {
@@ -513,8 +590,8 @@
   opacity: 0;
   transform: scale(0.35);
   transition:
-    transform 900ms cubic-bezier(0.16, 1, 0.3, 1),
-    opacity 850ms ease-out;
+    transform var(--intro-tr-dur) var(--intro-ease),
+    opacity var(--intro-exit-dur) ease-out;
   will-change: transform, opacity;
 }
 
@@ -526,24 +603,43 @@
 .vinoth-intro-composition {
   transform: scale(1) translate3d(0, 0, 0);
   opacity: 1;
+  filter: blur(0px);
   transition:
-    transform 880ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 760ms ease-out;
+    transform var(--intro-tr-dur) var(--intro-ease),
+    opacity var(--intro-exit-dur) ease-out,
+    filter var(--intro-exit-dur) ease-out;
   will-change: transform, opacity;
 }
 
 .vinoth-intro-composition--forward {
-  transform: scale(1.075) translate3d(0, -4px, 0);
+  transform: scale(var(--intro-zoom)) translate3d(0, -4px, 0);
   opacity: 0;
+  filter: blur(var(--intro-blur));
+}
+
+.vinoth-intro-tr--cinema_zoom .vinoth-intro-composition--forward {
+  transform: scale(calc(var(--intro-zoom) + 0.08)) translate3d(0, -2px, 0);
+}
+
+.vinoth-intro-tr--silk_fade .vinoth-intro-composition--forward {
+  transform: scale(1.015) translate3d(0, -6px, 0);
 }
 
 .vinoth-intro-logo-wrap {
   opacity: 0;
   transform: translate3d(0, 14px, 0) scale(0.94);
   transition:
-    opacity 760ms cubic-bezier(0.16, 1, 0.3, 1),
-    transform 860ms cubic-bezier(0.16, 1, 0.3, 1);
+    opacity var(--intro-logo-dur) cubic-bezier(0.16, 1, 0.3, 1),
+    transform calc(var(--intro-logo-dur) + 80ms) cubic-bezier(0.16, 1, 0.3, 1);
   will-change: transform, opacity;
+}
+
+.vinoth-intro-logo-wrap--scale_glow {
+  transform: translate3d(0, 0, 0) scale(0.82);
+}
+
+.vinoth-intro-logo-wrap--soft_float {
+  transform: translate3d(0, 22px, 0) scale(0.97);
 }
 
 .vinoth-intro-logo-wrap--visible {
@@ -567,7 +663,7 @@
 }
 
 .vinoth-intro-logo-halo--active {
-  opacity: 1;
+  opacity: min(1, var(--intro-logo-glow));
   transform: scale(1.04);
 }
 
@@ -586,21 +682,26 @@
   );
 }
 
+.vinoth-intro-logo-scaled {
+  transform: scale(var(--intro-logo-scale));
+  transform-origin: center center;
+}
+
 .vinoth-intro-logo-img {
   filter: drop-shadow(0 12px 26px rgba(0, 0, 0, 0.78))
-    drop-shadow(0 0 18px rgba(218, 170, 74, 0.24));
+    drop-shadow(0 0 calc(18px * var(--intro-logo-glow)) rgba(218, 170, 74, 0.26));
 }
 
 .vinoth-intro-logo-sweep {
   background: linear-gradient(
     112deg,
     transparent 26%,
-    rgba(255, 244, 204, 0.38) 49%,
-    rgba(232, 186, 94, 0.16) 56%,
+    rgba(255, 244, 204, calc(0.36 * var(--intro-logo-sweep))) 49%,
+    rgba(232, 186, 94, calc(0.16 * var(--intro-logo-sweep))) 56%,
     transparent 72%
   );
   transform: translate3d(-125%, 0, 0) skewX(-18deg);
-  animation: vinoth-intro-sweep-pass 760ms cubic-bezier(0.22, 1, 0.36, 1) 420ms 1 forwards;
+  animation: vinoth-intro-sweep-pass 760ms var(--intro-ease) 420ms 1 forwards;
   will-change: transform;
 }
 
@@ -630,7 +731,7 @@
   transition:
     opacity 540ms ease-out,
     transform 820ms cubic-bezier(0.16, 1, 0.3, 1),
-    clip-path 1050ms cubic-bezier(0.25, 0.85, 0.25, 1);
+    clip-path var(--intro-title-dur) cubic-bezier(0.25, 0.85, 0.25, 1);
   will-change: clip-path, transform, opacity;
 }
 
@@ -644,17 +745,57 @@
 .vinoth-intro-title-foil {
   font-family: "Great Vibes", "Newsreader", Georgia, "Times New Roman", serif;
   font-weight: 400;
-  font-size: clamp(2.55rem, 9.2vw, 5.45rem);
+  font-size: calc(clamp(2.55rem, 9.2vw, 5.45rem) * var(--intro-title-scale));
   line-height: 1.28;
-  letter-spacing: 0.02em;
+  letter-spacing: var(--intro-title-tracking);
   padding: 0.12em 0.38em;
   white-space: nowrap;
+}
+
+/* Mobile preview container scaling */
+.vinoth-intro-stage--mobile-preview .vinoth-intro-title-depth,
+.vinoth-intro-stage--mobile-preview .vinoth-intro-title-foil {
+  font-size: calc(2.15rem * var(--intro-title-scale));
+  padding: 0.12em 0.24em;
+}
+
+/* Curated Intro Typography Presets */
+.vinoth-intro-font--great_vibes .vinoth-intro-title-depth,
+.vinoth-intro-font--great_vibes .vinoth-intro-title-foil {
+  font-family: "Great Vibes", "Newsreader", Georgia, serif;
+  font-weight: 400;
+  font-style: normal;
+}
+
+.vinoth-intro-font--newsreader_italic .vinoth-intro-title-depth,
+.vinoth-intro-font--newsreader_italic .vinoth-intro-title-foil {
+  font-family: "Newsreader", Georgia, serif;
+  font-weight: 500;
+  font-style: italic;
+  font-size: calc(clamp(2.15rem, 6.8vw, 4.35rem) * var(--intro-title-scale));
+}
+
+.vinoth-intro-font--playfair_italic .vinoth-intro-title-depth,
+.vinoth-intro-font--playfair_italic .vinoth-intro-title-foil {
+  font-family: "Playfair Display", "Newsreader", Georgia, serif;
+  font-weight: 600;
+  font-style: italic;
+  font-size: calc(clamp(2.05rem, 6.4vw, 4.15rem) * var(--intro-title-scale));
+}
+
+.vinoth-intro-font--cinzel_editorial .vinoth-intro-title-depth,
+.vinoth-intro-font--cinzel_editorial .vinoth-intro-title-foil {
+  font-family: "Cinzel", "Newsreader", Georgia, serif;
+  font-weight: 600;
+  font-style: normal;
+  text-transform: uppercase;
+  font-size: calc(clamp(1.8rem, 5.4vw, 3.65rem) * var(--intro-title-scale));
 }
 
 @media (max-width: 375px) {
   .vinoth-intro-title-depth,
   .vinoth-intro-title-foil {
-    font-size: clamp(2.15rem, 11vw, 2.55rem);
+    font-size: calc(clamp(2.15rem, 11vw, 2.55rem) * var(--intro-title-scale));
     padding: 0.12em 0.26em;
   }
 }
@@ -666,7 +807,7 @@
     0 2px 0 rgba(126, 84, 21, 0.88),
     0 3px 0 rgba(78, 48, 10, 0.86),
     0 10px 22px rgba(0, 0, 0, 0.86),
-    0 0 26px rgba(226, 178, 86, 0.28);
+    0 0 calc(26px * var(--intro-text-glow)) rgba(226, 178, 86, 0.3);
 }
 
 .vinoth-intro-title-foil {
@@ -687,11 +828,28 @@
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
-  filter: drop-shadow(0 0 8px rgba(236, 192, 98, 0.22));
+  filter:
+    saturate(var(--intro-gold-intensity))
+    brightness(calc(0.92 + var(--intro-gold-intensity) * 0.08))
+    drop-shadow(0 0 calc(8px * var(--intro-text-glow)) rgba(236, 192, 98, 0.24));
 }
 
 .vinoth-intro-title-foil--sheen {
-  animation: vinoth-intro-gold-sheen 1550ms cubic-bezier(0.22, 1, 0.36, 1) 280ms 1 forwards;
+  animation: vinoth-intro-gold-sheen 1550ms var(--intro-ease) 280ms 1 forwards;
+}
+
+.vinoth-intro-sub-wrap {
+  opacity: 0;
+  transform: translate3d(0, 10px, 0);
+  transition:
+    opacity 680ms ease-out,
+    transform 760ms cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: transform, opacity;
+}
+
+.vinoth-intro-sub-wrap--visible {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
 }
 
 .vinoth-intro-particle {
@@ -707,6 +865,20 @@
   animation-iteration-count: 1;
   animation-fill-mode: both;
   will-change: transform, opacity;
+}
+
+@keyframes vinoth-intro-stage-sweep-anim {
+  0% {
+    opacity: 0;
+    transform: translate3d(-100%, 0, 0);
+  }
+  25% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(100%, 0, 0);
+  }
 }
 
 @keyframes vinoth-intro-sweep-pass {

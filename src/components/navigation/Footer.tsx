@@ -72,6 +72,11 @@ export function Footer() {
                   Digital Refund Policy
                 </button>
               </li>
+              <li>
+                <button onClick={() => navigate('account-deletion')} className="hover:text-[var(--text-strong)]">
+                  Account Deletion
+                </button>
+              </li>
             </ul>
           </div>
 

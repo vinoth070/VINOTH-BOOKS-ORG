@@ -36,7 +36,8 @@ export type AppView =
   | 'admin-login'
   | 'legal-privacy'
   | 'legal-terms'
-  | 'legal-refund';
+  | 'legal-refund'
+  | 'account-deletion';
 
 export interface LibraryBookRecord extends LibraryEntry {
   book: Book;
@@ -134,8 +135,22 @@ function detectInitialRoute(): { view: AppView; token: string | null } {
     const params = new URLSearchParams(window.location.search);
     const token = params.get('token');
 
-    if (window.location.pathname.startsWith('/invite') && token) {
+    const pathname = window.location.pathname.replace(/\/+$/, '') || '/';
+
+    if (pathname.startsWith('/invite') && token) {
       return { view: 'invite', token };
+    }
+    if (pathname === '/privacy' || pathname === '/privacy-policy') {
+      return { view: 'legal-privacy', token: null };
+    }
+    if (pathname === '/terms' || pathname === '/terms-and-conditions') {
+      return { view: 'legal-terms', token: null };
+    }
+    if (pathname === '/refund' || pathname === '/refund-policy') {
+      return { view: 'legal-refund', token: null };
+    }
+    if (pathname === '/account-deletion' || pathname === '/delete-account') {
+      return { view: 'account-deletion', token: null };
     }
 
     // Non-destructive read: AppProvider's single-execution bootstrap will consume & clear this once
@@ -217,6 +232,36 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
       setActiveDetailBook(null);
       setView(next);
+      try {
+        const legalPathMap: Partial<Record<AppView, string>> = {
+          'legal-privacy': '/privacy',
+          'legal-terms': '/terms',
+          'legal-refund': '/refund',
+          'account-deletion': '/account-deletion',
+        };
+        const targetPath = legalPathMap[next];
+        const currentPath = window.location.pathname.replace(/\/+$/, '') || '/';
+        if (targetPath && currentPath !== targetPath) {
+          window.history.replaceState(null, '', targetPath);
+        } else if (
+          !targetPath &&
+          next !== 'invite' &&
+          [
+            '/privacy',
+            '/privacy-policy',
+            '/terms',
+            '/terms-and-conditions',
+            '/refund',
+            '/refund-policy',
+            '/account-deletion',
+            '/delete-account',
+          ].includes(currentPath)
+        ) {
+          window.history.replaceState(null, '', '/');
+        }
+      } catch {
+        // Ignore history API restrictions in embedded frames
+      }
       window.scrollTo({ top: 0, behavior: 'smooth' });
     },
     []

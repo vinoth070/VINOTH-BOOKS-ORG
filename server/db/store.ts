@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
+  AccountDeletionRequest,
   AnalyticsOverview,
   Announcement,
   AuditLogEntry,
@@ -25,7 +26,12 @@ import type {
   StorageUsageReport,
   SupportConversation,
   UserRole,
+  IntroSettings,
 } from '../../src/types/index.js';
+import {
+  DEFAULT_INTRO_SETTINGS,
+  sanitizeIntroSettings,
+} from '../../src/utils/introSettings.js';
 import {
   SEED_ANNOUNCEMENTS,
   SEED_AUTHORS,
@@ -110,7 +116,9 @@ export interface StoreSchema {
   uploadFailures: UploadFailureRecord[];
   auditLogs: AuditLogEntry[];
   supportConversations: SupportConversation[];
+  accountDeletionRequests?: AccountDeletionRequest[];
   settings: SiteSettings;
+  introSettingsDraft?: IntroSettings;
   razorpayMeta: RazorpayMetaState;
   ownerClaimed: boolean;
   ownerEmail: string;
@@ -178,8 +186,10 @@ function createInitialState(): StoreSchema {
     supportConversations: [],
     settings: {
       ...SEED_SETTINGS,
+      introSettings: { ...DEFAULT_INTRO_SETTINGS },
       razorpayConfigured: hasRazorpayKeys,
     },
+    introSettingsDraft: undefined,
     razorpayMeta: {
       enabled: true,
       mode: 'test',
@@ -238,6 +248,7 @@ function hydrateParsedState(parsed: Partial<StoreSchema>): StoreSchema {
     webhookEvents: parsed.webhookEvents || [],
     uploadFailures: parsed.uploadFailures || [],
     supportConversations: parsed.supportConversations || [],
+    accountDeletionRequests: parsed.accountDeletionRequests || [],
     razorpayMeta: {
       ...base.razorpayMeta,
       ...(parsed.razorpayMeta || {}),
@@ -251,7 +262,17 @@ function hydrateParsedState(parsed: Partial<StoreSchema>): StoreSchema {
         ...base.settings.membership,
         ...(parsed.settings?.membership || {}),
       },
+      introSettings: parsed.settings?.introSettings
+        ? sanitizeIntroSettings(parsed.settings.introSettings, DEFAULT_INTRO_SETTINGS, undefined, {
+            preserveUpdatedAt: true,
+          })
+        : { ...DEFAULT_INTRO_SETTINGS },
     },
+    introSettingsDraft: parsed.introSettingsDraft
+      ? sanitizeIntroSettings(parsed.introSettingsDraft, DEFAULT_INTRO_SETTINGS, undefined, {
+          preserveUpdatedAt: true,
+        })
+      : undefined,
     sessionSecret: parsed.sessionSecret || base.sessionSecret,
   };
 

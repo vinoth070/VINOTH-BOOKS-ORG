@@ -15,7 +15,7 @@ import { BookDetailModal } from './components/book/BookDetailModal';
 import { SampleReaderModal } from './components/book/SampleReaderModal';
 import { HomePage } from './pages/HomePage';
 import { ExplorePage } from './pages/ExplorePage';
-import { AboutPage, LegalPage } from './pages/AboutAndLegalPages';
+import { AboutPage, AccountDeletionPage, LegalPage } from './pages/AboutAndLegalPages';
 import { AuthPage } from './pages/AuthPage';
 import { CheckoutPage } from './pages/CheckoutPage';
 import { AccountPage } from './pages/AccountPage';
@@ -110,6 +110,7 @@ function AppShell() {
           {view === 'legal-privacy' && <LegalPage type="privacy" />}
           {view === 'legal-terms' && <LegalPage type="terms" />}
           {view === 'legal-refund' && <LegalPage type="refund" />}
+          {view === 'account-deletion' && <AccountDeletionPage />}
           {view === 'checkout' && <CheckoutPage />}
           {view === 'account' && <AccountPage />}
 

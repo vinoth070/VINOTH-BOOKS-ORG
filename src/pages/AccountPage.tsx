@@ -17,6 +17,7 @@ import {
   Shield,
   ShoppingBag,
   Sparkles,
+  Trash2,
   User,
   X,
   XCircle,
@@ -61,6 +62,13 @@ export function AccountPage() {
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [pwBusy, setPwBusy] = useState(false);
+
+  // Self-service account deletion state
+  const [deleteConfirmEmail, setDeleteConfirmEmail] = useState('');
+  const [deletePassword, setDeletePassword] = useState('');
+  const [deleteReason, setDeleteReason] = useState('');
+  const [deleteStepConfirm, setDeleteStepConfirm] = useState(false);
+  const [deleteBusy, setDeleteBusy] = useState(false);
 
   // Book Creator Membership application state
   const [creatorPenName, setCreatorPenName] = useState('');
@@ -181,6 +189,36 @@ export function AccountPage() {
       notify(err instanceof Error ? err.message : 'Could not update password.', 'error');
     } finally {
       setPwBusy(false);
+    }
+  };
+
+  const handleDeleteAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user) return;
+    if (deleteConfirmEmail.trim().toLowerCase() !== user.email.toLowerCase()) {
+      notify('Please type your exact account email to confirm deletion.', 'error');
+      return;
+    }
+    if (!deleteStepConfirm) {
+      setDeleteStepConfirm(true);
+      return;
+    }
+    setDeleteBusy(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; message: string }>('/api/auth/delete-account', {
+        method: 'POST',
+        body: {
+          confirmEmail: deleteConfirmEmail.trim(),
+          currentPassword: deletePassword || undefined,
+          reason: deleteReason.trim() || undefined,
+        },
+      });
+      notify(res.message, 'success');
+      await logout();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not delete account.', 'error');
+    } finally {
+      setDeleteBusy(false);
     }
   };
 
@@ -1196,47 +1234,167 @@ export function AccountPage() {
 
         {/* SECURITY */}
         {accountTab === 'security' && (
-          <div className="max-w-lg border border-[var(--border)] bg-[var(--surface)] p-6">
-            <h2 className="font-editorial text-2xl font-semibold text-[var(--text-strong)]">
-              Change Password
-            </h2>
-            <p className="mt-1 text-xs text-[var(--muted)]">
-              Update your account password. Requires your current password.
-            </p>
-            <form onSubmit={handleChangePassword} className="mt-5 space-y-4">
-              <div>
-                <label className="mb-1.5 block text-xs font-semibold tracking-wider uppercase">
-                  Current Password
-                </label>
-                <input
-                  type="password"
-                  required
-                  value={currentPassword}
-                  onChange={(e) => setCurrentPassword(e.target.value)}
-                  className="w-full border border-[var(--border-strong)] bg-[var(--bg)] px-3.5 py-2.5 text-sm"
-                />
+          <div className="max-w-xl space-y-8">
+            <div className="border border-[var(--border)] bg-[var(--surface)] p-6">
+              <h2 className="font-editorial text-2xl font-semibold text-[var(--text-strong)]">
+                Change Password
+              </h2>
+              <p className="mt-1 text-xs text-[var(--muted)]">
+                Update your account password. Requires your current password.
+              </p>
+              <form onSubmit={handleChangePassword} className="mt-5 space-y-4">
+                <div>
+                  <label className="mb-1.5 block text-xs font-semibold tracking-wider uppercase">
+                    Current Password
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    className="w-full border border-[var(--border-strong)] bg-[var(--bg)] px-3.5 py-2.5 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1.5 block text-xs font-semibold tracking-wider uppercase">
+                    New Password (8+ characters)
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    className="w-full border border-[var(--border-strong)] bg-[var(--bg)] px-3.5 py-2.5 text-sm"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={pwBusy}
+                  className="bg-[var(--accent)] px-6 py-3 text-xs font-semibold tracking-wider text-[#FFFCF6] uppercase disabled:opacity-50"
+                >
+                  {pwBusy ? 'Updating...' : 'Update Password'}
+                </button>
+              </form>
+            </div>
+
+            {/* In-App Account & Data Deletion */}
+            <div className="border border-red-500/35 bg-[var(--surface)] p-6">
+              <div className="flex items-start gap-3">
+                <Trash2 size={20} className="mt-1 shrink-0 text-red-600 dark:text-red-400" />
+                <div>
+                  <h2 className="font-editorial text-2xl font-semibold text-[var(--text-strong)]">
+                    Delete Account &amp; Personal Data
+                  </h2>
+                  <p className="mt-1 text-xs leading-6 text-[var(--muted)]">
+                    Permanently close your VINOTH BOOKS account and erase your profile fields, wishlist, bookmarked favorites, reading progress, and active sessions. Completed INR order receipts and Razorpay references remain retained solely as required for Indian tax and accounting compliance.
+                  </p>
+                </div>
               </div>
-              <div>
-                <label className="mb-1.5 block text-xs font-semibold tracking-wider uppercase">
-                  New Password (8+ characters)
-                </label>
-                <input
-                  type="password"
-                  required
-                  minLength={8}
-                  value={newPassword}
-                  onChange={(e) => setNewPassword(e.target.value)}
-                  className="w-full border border-[var(--border-strong)] bg-[var(--bg)] px-3.5 py-2.5 text-sm"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={pwBusy}
-                className="bg-[var(--accent)] px-6 py-3 text-xs font-semibold tracking-wider text-[#FFFCF6] uppercase disabled:opacity-50"
-              >
-                {pwBusy ? 'Updating...' : 'Update Password'}
-              </button>
-            </form>
+
+              {user.role === 'owner' || user.role === 'admin' ? (
+                <div className="mt-4 border border-amber-500/35 bg-amber-500/10 p-4 text-xs leading-6 text-[var(--text)]">
+                  Owner and Administrator accounts cannot be self-deleted to prevent accidental store lockout. Transfer administrative ownership before closing this account.
+                </div>
+              ) : (
+                <form onSubmit={handleDeleteAccount} className="mt-5 space-y-4">
+                  <div>
+                    <label
+                      htmlFor="delete-confirm-email"
+                      className="mb-1.5 block text-xs font-semibold tracking-wider uppercase"
+                    >
+                      Type Your Account Email ({user.email}) to Confirm *
+                    </label>
+                    <input
+                      id="delete-confirm-email"
+                      type="email"
+                      required
+                      value={deleteConfirmEmail}
+                      onChange={(e) => {
+                        setDeleteConfirmEmail(e.target.value);
+                        setDeleteStepConfirm(false);
+                      }}
+                      placeholder={user.email}
+                      className="w-full border border-[var(--border-strong)] bg-[var(--bg)] px-3.5 py-2.5 text-sm"
+                    />
+                  </div>
+
+                  {user.authProvider === 'password' && (
+                    <div>
+                      <label
+                        htmlFor="delete-current-password"
+                        className="mb-1.5 block text-xs font-semibold tracking-wider uppercase"
+                      >
+                        Current Password *
+                      </label>
+                      <input
+                        id="delete-current-password"
+                        type="password"
+                        required
+                        value={deletePassword}
+                        onChange={(e) => setDeletePassword(e.target.value)}
+                        className="w-full border border-[var(--border-strong)] bg-[var(--bg)] px-3.5 py-2.5 text-sm"
+                      />
+                    </div>
+                  )}
+
+                  <div>
+                    <label
+                      htmlFor="delete-reason"
+                      className="mb-1.5 block text-xs font-semibold tracking-wider uppercase"
+                    >
+                      Reason (Optional)
+                    </label>
+                    <input
+                      id="delete-reason"
+                      type="text"
+                      maxLength={400}
+                      value={deleteReason}
+                      onChange={(e) => setDeleteReason(e.target.value)}
+                      placeholder="Optional feedback..."
+                      className="w-full border border-[var(--border-strong)] bg-[var(--bg)] px-3.5 py-2.5 text-sm"
+                    />
+                  </div>
+
+                  {deleteStepConfirm && (
+                    <div className="border border-red-500/40 bg-red-500/10 p-3.5 text-xs leading-6 text-red-700 dark:text-red-300">
+                      This action is permanent. You will be signed out immediately and will no longer be able to access this account. Click <strong>Confirm Permanent Deletion</strong> below to proceed.
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-3">
+                    <button
+                      type="submit"
+                      disabled={deleteBusy}
+                      className="inline-flex items-center gap-2 bg-red-700 px-5 py-2.5 text-xs font-semibold tracking-wider text-white uppercase hover:bg-red-800 disabled:opacity-50"
+                    >
+                      <Trash2 size={13} />
+                      {deleteBusy
+                        ? 'Deleting Account...'
+                        : deleteStepConfirm
+                          ? 'Confirm Permanent Deletion'
+                          : 'Delete My Account'}
+                    </button>
+                    {deleteStepConfirm && !deleteBusy && (
+                      <button
+                        type="button"
+                        onClick={() => setDeleteStepConfirm(false)}
+                        className="border border-[var(--border-strong)] px-4 py-2.5 text-xs font-semibold tracking-wider text-[var(--text)] uppercase"
+                      >
+                        Cancel
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => navigate('account-deletion')}
+                      className="text-xs text-[var(--muted)] underline hover:text-[var(--text-strong)]"
+                    >
+                      View full deletion policy
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
           </div>
         )}
       </div>

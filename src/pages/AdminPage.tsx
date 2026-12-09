@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -23,6 +23,7 @@ import {
   RefreshCw,
   Settings,
   Shield,
+  Sparkles,
   Tag,
   UserCheck,
   UserPlus,
@@ -37,7 +38,34 @@ import { AdminBooksSection } from './admin/AdminBooksSection';
 import { AdminCommerceSection } from './admin/AdminCommerceSection';
 import { AdminContentSystemSection } from './admin/AdminContentSystemSection';
 import { AdminSupportSection } from './admin/AdminSupportSection';
+import { AdminIntroStudioSection } from './admin/AdminIntroStudioSection';
 import type { AnalyticsOverview } from '../types';
+
+class IntroStudioErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { failed: boolean; message: string }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { failed: false, message: '' };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return { failed: true, message: error.message || 'Unable to render Cinematic Intro Studio.' };
+  }
+
+  render() {
+    if (this.state.failed) {
+      return (
+        <div className="border border-red-500/40 bg-red-500/10 p-6 text-sm text-red-800 dark:text-red-300">
+          <p className="font-semibold">Cinematic Intro Studio encountered an error.</p>
+          <p className="mt-1 text-xs opacity-90">{this.state.message}</p>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 interface NavGroup {
   group: string;
@@ -241,6 +269,12 @@ export function AdminPage() {
           id: 'design',
           label: 'Website Design Studio',
           icon: Paintbrush,
+          roles: ['owner', 'admin', 'editor'],
+        },
+        {
+          id: 'intro-studio',
+          label: 'Cinematic Intro Studio',
+          icon: Sparkles,
           roles: ['owner', 'admin', 'editor'],
         },
         {
@@ -544,6 +578,12 @@ export function AdminPage() {
               section={adminSection}
               onMembershipChanged={loadPendingBadge}
             />
+          )}
+
+          {adminSection === 'intro-studio' && (
+            <IntroStudioErrorBoundary>
+              <AdminIntroStudioSection />
+            </IntroStudioErrorBoundary>
           )}
 
           {(adminSection === 'design' ||

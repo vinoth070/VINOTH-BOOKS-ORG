@@ -424,6 +424,29 @@ export interface AuditLogEntry {
   createdAt: string;
 }
 
+export type {
+  IntroBackgroundPreset,
+  IntroBackgroundSettings,
+  IntroComputedTimeline,
+  IntroEffectsSettings,
+  IntroFontPreset,
+  IntroLogoEntrance,
+  IntroLogoSettings,
+  IntroMusicDurationBehavior,
+  IntroMusicSettings,
+  IntroParticleDensity,
+  IntroParticleSpeed,
+  IntroRepeatBehavior,
+  IntroSettings,
+  IntroTimingSettings,
+  IntroTransitionEasing,
+  IntroTransitionSettings,
+  IntroTransitionStyle,
+  IntroTypographySettings,
+} from '../utils/introSettings';
+
+import type { IntroSettings } from '../utils/introSettings';
+
 export interface SiteSettings {
   storeName: string;
   storeTagline: string;
@@ -435,6 +458,7 @@ export interface SiteSettings {
   razorpayMode: 'test' | 'live';
   razorpayConfigured: boolean;
   membership: MembershipSettings;
+  introSettings?: IntroSettings;
   updatedAt: string;
 }
 
@@ -481,4 +505,16 @@ export interface ReadingProgressRecord {
   percent: number;
   updatedAt: string;
 }
+
+export interface AccountDeletionRequest {
+  id: string;
+  userId?: string;
+  email: string;
+  source: 'in_app' | 'web_form';
+  reason?: string;
+  status: 'pending_verification' | 'completed';
+  requestedAt: string;
+  completedAt?: string;
+}
+
 

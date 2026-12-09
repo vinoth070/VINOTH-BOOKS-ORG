@@ -5,6 +5,7 @@ import { useApp } from '../app/providers/AppProvider';
 import { apiRequest } from '../services/api/client';
 import { formatINR } from '../utils/currency';
 import { BookCoverArtwork } from '../components/book/BookArtwork';
+import { BookTiltCard } from '../components/book/BookTiltCard';
 
 export function ExplorePage() {
   const { categories, openBookDetail, addToCart, startBuyNow, ownedBookIds } = useApp();
@@ -123,14 +124,12 @@ export function ExplorePage() {
             const hasDiscount = typeof book.discountPrice === 'number' && book.discountPrice < book.price;
             return (
               <article key={book.id} className="group flex flex-col">
-                <button
-                  type="button"
+                <BookTiltCard
+                  ariaLabel={`Inspect ${book.title} by ${book.author}`}
                   onClick={(e) => openBookDetail(book, e.currentTarget.getBoundingClientRect())}
-                  data-cursor="open-book"
-                  className="aspect-[3/4] w-full overflow-hidden bg-[var(--surface-2)] shadow-[var(--shadow-sm)] transition-transform duration-300 group-hover:-translate-y-1"
                 >
                   <BookCoverArtwork book={book} size="card" />
-                </button>
+                </BookTiltCard>
                 <div className="mt-4 flex items-center justify-between text-xs text-[var(--muted)]">
                   <span>{book.categoryName} · {book.fileFormat}</span>
                   <span className="font-mono-tabular">{book.publicationDate.slice(0, 4)}</span>

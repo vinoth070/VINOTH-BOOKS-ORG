@@ -42,6 +42,7 @@ import {
   toPublicUser,
   type StoredUser,
 } from './server/db/store.js';
+import { uploadPublicCoverToSupabaseStorage } from './server/db/remotePersistence.js';
 import {
   generateId,
   generateVerificationCode,
@@ -492,6 +493,32 @@ function sanitizeText(val: string): string {
   return val.replace(/[<>]/g, '');
 }
 
+function isValidBookCoverUrl(url: string): boolean {
+  const trimmed = url.trim();
+  if (!trimmed) return true; // Empty string intentionally renders branded VINOTH BOOKS default cover
+  if (/^(blob:|data:|javascript:)/i.test(trimmed)) return false;
+  if (/^\/src\/assets\/images\/[a-zA-Z0-9._-]+\.(?:png|jpe?g|webp|avif)$/i.test(trimmed)) {
+    return true;
+  }
+  const extraHosts: string[] = [];
+  const rawSbUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
+  if (rawSbUrl) {
+    try {
+      const sbHost = new URL(rawSbUrl).hostname.toLowerCase();
+      if (sbHost) extraHosts.push(sbHost);
+    } catch {
+      // Ignore malformed env URL
+    }
+  }
+  const configuredAllowed = (process.env.INTRO_MEDIA_ALLOWED_HOSTS || '')
+    .split(',')
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean);
+  const allowedHosts =
+    configuredAllowed.length > 0 ? Array.from(new Set([...configuredAllowed, ...extraHosts])) : undefined;
+  return isSafeIntroLogoUrl(trimmed, allowedHosts);
+}
+
 function getEffectivePrice(book: Book): number {
   if (typeof book.discountPrice === 'number' && book.discountPrice >= 0 && book.discountPrice < book.price) {
     return Number(book.discountPrice.toFixed(2));
@@ -828,7 +855,11 @@ async function startServer() {
   });
 
   // Public uploaded assets (covers, spines, previews, sample PDFs, avatars — NEVER protected ebooks)
-  app.use('/uploads/public', express.static(UPLOADS_PUBLIC_DIR, { maxAge: '7d' }));
+  app.use('/uploads/public', express.static(UPLOADS_PUBLIC_DIR, { maxAge: '7d', etag: true, lastModified: true }));
+  app.use('/uploads/public', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(404).json({ error: 'Uploaded asset not found.' });
+  });
 
   app.get('/api/health', (_req, res) => {
     const persistence = getPersistenceStatus();
@@ -2816,6 +2847,11 @@ async function startServer() {
     }
     const store = getStore();
     const data = parsed.data;
+    if (data.coverUrl && !isValidBookCoverUrl(data.coverUrl)) {
+      return res.status(400).json({
+        error: 'Book cover URL must be a permanent public HTTPS image URL or an uploaded cover asset (temporary preview URLs are not allowed).',
+      });
+    }
     const now = new Date().toISOString();
     const slugBase = data.title
       .toLowerCase()
@@ -2864,6 +2900,7 @@ async function startServer() {
       updatedAt: now,
     };
 
+    const prevAuditLogs = [...store.auditLogs];
     store.books.unshift(book);
     appendAuditLog(
       {
@@ -2877,7 +2914,11 @@ async function startServer() {
       },
       { skipSave: true }
     );
-    if (!(await persistOrFail(res, 'create book'))) return;
+    if (!(await persistOrFail(res, 'create book'))) {
+      store.books = store.books.filter((b) => b.id !== book.id);
+      store.auditLogs = prevAuditLogs;
+      return;
+    }
     broadcastPublicUpdate('catalog');
 
     return res.status(201).json({ book: enrichBook(book, store.categories) });
@@ -2893,6 +2934,13 @@ async function startServer() {
       return res.status(400).json({ error: 'Invalid book update fields.' });
     }
     const d = parsed.data;
+    if (d.coverUrl !== undefined && d.coverUrl !== '' && !isValidBookCoverUrl(d.coverUrl)) {
+      return res.status(400).json({
+        error: 'Book cover URL must be a permanent public HTTPS image URL or an uploaded cover asset (temporary preview URLs are not allowed).',
+      });
+    }
+    const previousBookSnapshot = { ...book, tags: [...book.tags] };
+    const previousAuditLogs = [...store.auditLogs];
     const previousEbookRef = book.ebookFileReference;
 
     if (d.title !== undefined) book.title = sanitizeText(d.title);
@@ -2912,8 +2960,8 @@ async function startServer() {
     if (d.pages !== undefined) book.pages = d.pages;
     if (d.language !== undefined) book.language = sanitizeText(d.language);
     if (d.isbn !== undefined) book.isbn = sanitizeText(d.isbn);
-    if (d.coverUrl !== undefined) book.coverUrl = d.coverUrl;
-    if (d.spineUrl !== undefined) book.spineUrl = d.spineUrl;
+    if ('coverUrl' in req.body && d.coverUrl !== undefined) book.coverUrl = d.coverUrl;
+    if ('spineUrl' in req.body && d.spineUrl !== undefined) book.spineUrl = d.spineUrl;
     if (d.coverStyle !== undefined) book.coverStyle = d.coverStyle as Book['coverStyle'];
     if (d.spineColor !== undefined) book.spineColor = d.spineColor;
     if (d.spineTextColor !== undefined) book.spineTextColor = d.spineTextColor;
@@ -2945,7 +2993,11 @@ async function startServer() {
       },
       { skipSave: true }
     );
-    if (!(await persistOrFail(res, 'update book'))) return;
+    if (!(await persistOrFail(res, 'update book'))) {
+      Object.assign(book, previousBookSnapshot);
+      store.auditLogs = previousAuditLogs;
+      return;
+    }
     broadcastPublicUpdate('catalog');
 
     // Safe PDF replacement cleanup: remove old protected file ONLY AFTER DB update succeeds & no other book references it
@@ -2970,6 +3022,68 @@ async function startServer() {
       }
     }
 
+    return res.json({ book: enrichBook(book, store.categories) });
+  });
+
+  // Dedicated atomic book cover update endpoint — updates ONLY coverUrl + updatedAt while preserving all other book metadata & PDF links
+  app.patch('/api/admin/books/:id/cover', requireRoles('owner', 'admin', 'editor'), async (req: AuthRequest, res: Response) => {
+    const store = getStore();
+    const book = store.books.find((b) => b.id === req.params.id);
+    if (!book) return res.status(404).json({ error: 'Book not found.' });
+
+    const schema = z.object({
+      coverUrl: z.string().trim().max(500),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid book cover URL payload.' });
+    }
+    const nextCoverUrl = parsed.data.coverUrl;
+    if (!isValidBookCoverUrl(nextCoverUrl)) {
+      return res.status(400).json({
+        error: 'Book cover URL must be a permanent public HTTPS image URL or an uploaded cover asset (temporary preview URLs are not allowed).',
+      });
+    }
+
+    // If a local /uploads/public/... path is referenced, verify the file exists on disk before saving
+    if (nextCoverUrl.startsWith('/uploads/public/')) {
+      const rel = nextCoverUrl.slice('/uploads/public/'.length);
+      const resolved = path.resolve(UPLOADS_PUBLIC_DIR, rel);
+      if (!resolved.startsWith(UPLOADS_PUBLIC_DIR + path.sep) || !fs.existsSync(resolved)) {
+        return res.status(400).json({
+          error: 'Uploaded cover image file could not be verified in public storage. Please re-upload the image.',
+        });
+      }
+    }
+
+    const previousCoverUrl = book.coverUrl;
+    const previousUpdatedAt = book.updatedAt;
+    const previousAuditLogs = [...store.auditLogs];
+
+    book.coverUrl = nextCoverUrl;
+    book.updatedAt = new Date().toISOString();
+
+    appendAuditLog(
+      {
+        actorId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        actorRole: req.authUser!.role,
+        action: 'book.cover_updated',
+        targetType: 'book',
+        targetId: book.id,
+        summary: `Updated cover image for "${book.title}"`,
+      },
+      { skipSave: true }
+    );
+
+    if (!(await persistOrFail(res, 'save book cover image'))) {
+      book.coverUrl = previousCoverUrl;
+      book.updatedAt = previousUpdatedAt;
+      store.auditLogs = previousAuditLogs;
+      return;
+    }
+
+    broadcastPublicUpdate('catalog');
     return res.json({ book: enrichBook(book, store.categories) });
   });
 
@@ -4212,13 +4326,42 @@ async function startServer() {
       const checksum = sha256Buffer(fileBuf);
       const target = resolveUploadSubdir(category);
 
+      let publicAssetUrl = target.isProtected
+        ? ''
+        : `/uploads/public/${target.publicRelPrefix}/${req.file.filename}`;
+
+      // For book cover images, upload durably to Supabase public storage when Supabase is configured
+      // so cover images persist across ephemeral container restarts and are publicly readable worldwide.
+      if (category === 'cover' && !target.isProtected) {
+        try {
+          const remoteCover = await uploadPublicCoverToSupabaseStorage(
+            fileBuf,
+            `${target.publicRelPrefix}/${req.file.filename}`,
+            req.file.mimetype
+          );
+          if (remoteCover?.publicUrl) {
+            publicAssetUrl = remoteCover.publicUrl;
+          }
+        } catch (storageErr) {
+          try {
+            fs.unlinkSync(req.file.path);
+          } catch {
+            // Ignore cleanup failure
+          }
+          const reason =
+            storageErr instanceof Error
+              ? `Cover image public storage upload failed: ${storageErr.message}`
+              : 'Cover image public storage upload failed.';
+          recordUploadFailure(req.file.originalname, reason);
+          return res.status(503).json({ error: reason });
+        }
+      }
+
       const asset = {
         id: generateId('med'),
         filename: req.file.filename,
         originalName: sanitizeText(req.file.originalname),
-        url: target.isProtected
-          ? ''
-          : `/uploads/public/${target.publicRelPrefix}/${req.file.filename}`,
+        url: publicAssetUrl,
         storagePath: target.isProtected
           ? `ebooks/${req.file.filename}`
           : `${target.publicRelPrefix}/${req.file.filename}`,
@@ -4230,6 +4373,7 @@ async function startServer() {
         uploadedBy: req.authUser!.email,
         createdAt: new Date().toISOString(),
       };
+      const prevAuditLogs = [...store.auditLogs];
       store.media.unshift(asset);
       appendAuditLog(
         {
@@ -4243,7 +4387,16 @@ async function startServer() {
         },
         { skipSave: true }
       );
-      if (!(await persistOrFail(res, 'save uploaded media metadata'))) return;
+      if (!(await persistOrFail(res, 'save uploaded media metadata'))) {
+        store.media = store.media.filter((m) => m.id !== asset.id);
+        store.auditLogs = prevAuditLogs;
+        try {
+          fs.unlinkSync(req.file.path);
+        } catch {
+          // Ignore cleanup failure
+        }
+        return;
+      }
 
       return res.status(201).json({
         asset,

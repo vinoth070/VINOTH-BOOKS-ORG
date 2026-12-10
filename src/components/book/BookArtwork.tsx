@@ -1,5 +1,30 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { Book, CoverStylePreset } from '../../types';
+
+export function getVersionedImageUrl(url: string | undefined, updatedAt?: string): string {
+  const trimmed = (url || '').trim();
+  if (!trimmed) return '';
+  if (/^(blob:|data:|javascript:)/i.test(trimmed)) return '';
+
+  const isVersionable =
+    trimmed.startsWith('/uploads/public/') || /^https:\/\//i.test(trimmed);
+  if (!isVersionable || !updatedAt) return trimmed;
+
+  // Never alter signed URLs whose cryptographic signature covers query parameters
+  if (/[?&](token|signature|x-amz-signature|x-goog-signature)=/i.test(trimmed)) {
+    return trimmed;
+  }
+
+  const ts = Date.parse(updatedAt);
+  if (!Number.isFinite(ts) || ts <= 0) return trimmed;
+
+  const [baseAndQuery, hash = ''] = trimmed.split('#');
+  const [base, query = ''] = baseAndQuery.split('?');
+  const params = new URLSearchParams(query);
+  params.set('v', String(ts));
+  const qs = params.toString();
+  return `${base}${qs ? `?${qs}` : ''}${hash ? `#${hash}` : ''}`;
+}
 
 interface PaletteSpec {
   bg: string;
@@ -133,7 +158,13 @@ export function BookCoverArtwork({
 }) {
   const [imgFailed, setImgFailed] = useState(false);
   const palette = resolveCategoryDefaultPalette(book);
-  const hasImage = Boolean(book.coverUrl && !imgFailed);
+  const resolvedCoverSrc = getVersionedImageUrl(book.coverUrl, book.updatedAt);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [resolvedCoverSrc]);
+
+  const hasImage = Boolean(resolvedCoverSrc && !imgFailed);
 
   const titleClasses =
     size === 'detail'
@@ -151,7 +182,8 @@ export function BookCoverArtwork({
         style={{ backgroundColor: palette.bg }}
       >
         <img
-          src={book.coverUrl}
+          key={resolvedCoverSrc}
+          src={resolvedCoverSrc}
           alt={`${book.title} by ${book.author} book cover`}
           referrerPolicy="no-referrer"
           loading={priority ? 'eager' : 'lazy'}
@@ -235,12 +267,18 @@ export function BookCoverArtwork({
 export function BookSpineArtwork({ book }: { book: Book }) {
   const [imgFailed, setImgFailed] = useState(false);
   const palette = resolveCategoryDefaultPalette(book);
+  const resolvedSpineSrc = getVersionedImageUrl(book.spineUrl, book.updatedAt);
 
-  if (book.spineUrl && !imgFailed) {
+  useEffect(() => {
+    setImgFailed(false);
+  }, [resolvedSpineSrc]);
+
+  if (resolvedSpineSrc && !imgFailed) {
     return (
       <div className="relative h-full w-full overflow-hidden" style={{ backgroundColor: book.spineColor || palette.bg }}>
         <img
-          src={book.spineUrl}
+          key={resolvedSpineSrc}
+          src={resolvedSpineSrc}
           alt={`${book.title} spine`}
           referrerPolicy="no-referrer"
           loading="lazy"

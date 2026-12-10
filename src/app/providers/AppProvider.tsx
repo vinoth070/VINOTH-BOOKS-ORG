@@ -210,6 +210,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
   const restoredCartRef = useRef(false);
+  const userRef = useRef<PublicUser | null>(null);
+
+  useEffect(() => {
+    userRef.current = user;
+  }, [user]);
 
   const notify = useCallback((message: string, tone: 'info' | 'success' | 'error' = 'info') => {
     const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -467,6 +472,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           ) {
             void refreshStorefront();
             void refreshAuthStatus();
+            if (parsed.type === 'catalog' && userRef.current) {
+              void refreshCustomerData();
+            }
           } else if (parsed.type === 'membership') {
             setMembershipUpdateTick((prev) => prev + 1);
             void refreshUser();
@@ -485,7 +493,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       unsubFirestore();
       eventSource?.close();
     };
-  }, [refreshStorefront, refreshAuthStatus, refreshUser]);
+  }, [refreshStorefront, refreshAuthStatus, refreshUser, refreshCustomerData]);
 
   useEffect(() => {
     if (restoredCartRef.current || books.length === 0) return;
@@ -517,6 +525,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         })
         .filter((x): x is CartItem => Boolean(x))
     );
+    setActiveDetailBook((prev) => {
+      if (!prev) return prev;
+      const fresh = books.find((b) => b.id === prev.id);
+      if (!fresh) return prev;
+      if (fresh.updatedAt === prev.updatedAt && fresh.coverUrl === prev.coverUrl) {
+        return prev;
+      }
+      return fresh;
+    });
   }, [books]);
 
   useEffect(() => {

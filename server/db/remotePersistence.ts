@@ -536,3 +536,125 @@ export async function writeRemoteSnapshot(
     );
   }
 }
+
+const DEFAULT_SUPABASE_PUBLIC_MEDIA_BUCKET = 'vinoth-public-media';
+
+/**
+ * Uploads a verified public book cover image to Supabase Storage (when Supabase is configured)
+ * so cover images persist durably across ephemeral container restarts (e.g. Render) and are
+ * publicly readable by every visitor without administrator authentication.
+ *
+ * Returns null when Supabase is not configured so local-only environments continue using disk storage.
+ */
+export async function uploadPublicCoverToSupabaseStorage(
+  buffer: Buffer,
+  objectPath: string,
+  mimeType: string
+): Promise<{ publicUrl: string; bucket: string; objectPath: string } | null> {
+  const sb = getSupabaseServerConfig();
+  if (!sb) {
+    return null;
+  }
+
+  const bucket =
+    (process.env.SUPABASE_PUBLIC_MEDIA_BUCKET || DEFAULT_SUPABASE_PUBLIC_MEDIA_BUCKET).trim() ||
+    DEFAULT_SUPABASE_PUBLIC_MEDIA_BUCKET;
+  const cleanObjectPath = objectPath
+    .replace(/^\/+/, '')
+    .split('/')
+    .map((segment) => encodeURIComponent(segment))
+    .join('/');
+  const uploadUrl = `${sb.url}/storage/v1/object/${encodeURIComponent(bucket)}/${cleanObjectPath}`;
+  const publicUrl = `${sb.url}/storage/v1/object/public/${encodeURIComponent(bucket)}/${cleanObjectPath}`;
+
+  const ensurePublicBucket = async (updateIfExists = false): Promise<void> => {
+    const endpoint = updateIfExists
+      ? `${sb.url}/storage/v1/bucket/${encodeURIComponent(bucket)}`
+      : `${sb.url}/storage/v1/bucket`;
+    const resp = await fetchWithTimeout(endpoint, {
+      method: updateIfExists ? 'PUT' : 'POST',
+      headers: {
+        apikey: sb.serviceRoleKey,
+        Authorization: `Bearer ${sb.serviceRoleKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        id: bucket,
+        name: bucket,
+        public: true,
+        file_size_limit: 15 * 1024 * 1024,
+        allowed_mime_types: ['image/jpeg', 'image/png', 'image/webp', 'image/avif'],
+      }),
+    });
+    if (!resp.ok && resp.status !== 409) {
+      const text = await resp.text();
+      const { summary, code } = extractErrorDetails(text);
+      throw new RemotePersistenceError(
+        `Supabase public cover bucket setup failed (${resp.status}): ${summary}`,
+        { status: resp.status, transient: isTransientHttpStatus(resp.status), code }
+      );
+    }
+  };
+
+  const performUpload = async (): Promise<Response> =>
+    fetchWithTimeout(uploadUrl, {
+      method: 'POST',
+      headers: {
+        apikey: sb.serviceRoleKey,
+        Authorization: `Bearer ${sb.serviceRoleKey}`,
+        'Content-Type': mimeType,
+        'Cache-Control': 'public, max-age=31536000, immutable',
+        'x-upsert': 'true',
+      },
+      body: new Uint8Array(buffer),
+    });
+
+  await withTransientRetry(
+    async () => {
+      let resp = await performUpload();
+      if (!resp.ok) {
+        const text = await resp.text();
+        const lower = text.toLowerCase();
+        if (
+          (resp.status === 400 || resp.status === 404) &&
+          (lower.includes('bucket') || lower.includes('not found'))
+        ) {
+          await ensurePublicBucket(false);
+          resp = await performUpload();
+        } else {
+          const { summary, code } = extractErrorDetails(text);
+          throw new RemotePersistenceError(
+            `Supabase Storage cover upload failed (${resp.status}): ${summary}`,
+            { status: resp.status, transient: isTransientHttpStatus(resp.status), code }
+          );
+        }
+      }
+      if (!resp.ok) {
+        const text = await resp.text();
+        const { summary, code } = extractErrorDetails(text);
+        throw new RemotePersistenceError(
+          `Supabase Storage cover upload failed (${resp.status}): ${summary}`,
+          { status: resp.status, transient: isTransientHttpStatus(resp.status), code }
+        );
+      }
+    },
+    { maxAttempts: 3, baseDelayMs: 300, label: 'Supabase public cover upload' }
+  );
+
+  // Verify the uploaded image is genuinely publicly readable without admin credentials
+  let headResp = await fetchWithTimeout(publicUrl, { method: 'HEAD' }, 8_000);
+  if (!headResp.ok) {
+    // If bucket pre-existed as private, promote it to public and re-verify once
+    await ensurePublicBucket(true);
+    headResp = await fetchWithTimeout(publicUrl, { method: 'HEAD' }, 8_000);
+  }
+  if (!headResp.ok) {
+    throw new RemotePersistenceError(
+      `Uploaded cover image is not publicly accessible (HTTP ${headResp.status}).`,
+      { status: headResp.status, transient: isTransientHttpStatus(headResp.status) }
+    );
+  }
+
+  return { publicUrl, bucket, objectPath };
+}
+

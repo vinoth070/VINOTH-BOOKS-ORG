@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Search, SlidersHorizontal } from 'lucide-react';
 import type { Book } from '../types';
 import { useApp } from '../app/providers/AppProvider';
@@ -8,27 +8,53 @@ import { BookCoverArtwork } from '../components/book/BookArtwork';
 import { BookTiltCard } from '../components/book/BookTiltCard';
 
 export function ExplorePage() {
-  const { categories, openBookDetail, addToCart, startBuyNow, ownedBookIds } = useApp();
+  const {
+    books: storefrontBooks,
+    categories,
+    openBookDetail,
+    addToCart,
+    startBuyNow,
+    ownedBookIds,
+  } = useApp();
   const [queryText, setQueryText] = useState('');
   const [categoryId, setCategoryId] = useState('all');
   const [sort, setSort] = useState('featured');
   const [books, setBooks] = useState<Book[]>([]);
   const [loading, setLoading] = useState(true);
+  const lastFilterKeyRef = useRef('');
+
+  const catalogSyncKey = storefrontBooks
+    .map((b) => `${b.id}:${b.updatedAt}:${b.coverUrl || ''}`)
+    .join('|');
 
   useEffect(() => {
+    const filterKey = `${queryText.trim()}|${categoryId}|${sort}`;
+    const isFilterChange = lastFilterKeyRef.current !== filterKey;
+    lastFilterKeyRef.current = filterKey;
+
+    let cancelled = false;
     const timer = window.setTimeout(() => {
-      setLoading(true);
+      if (isFilterChange) setLoading(true);
       const params = new URLSearchParams();
       if (queryText.trim()) params.set('q', queryText.trim());
       if (categoryId !== 'all') params.set('category', categoryId);
       params.set('sort', sort);
       void apiRequest<{ books: Book[] }>(`/api/public/books?${params.toString()}`)
-        .then((res) => setBooks(res.books))
-        .catch(() => setBooks([]))
-        .finally(() => setLoading(false));
-    }, 150);
-    return () => window.clearTimeout(timer);
-  }, [queryText, categoryId, sort]);
+        .then((res) => {
+          if (!cancelled) setBooks(res.books);
+        })
+        .catch(() => {
+          if (!cancelled) setBooks([]);
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
+    }, isFilterChange ? 150 : 40);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [queryText, categoryId, sort, catalogSyncKey]);
 
   return (
     <main className="relative z-10 mx-auto max-w-7xl px-4 py-12 sm:px-8">

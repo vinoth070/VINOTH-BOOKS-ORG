@@ -210,6 +210,7 @@ export function AdminBooksSection({
   };
 
   const handleFileUpload = async (field: UploadFieldKey, file: File) => {
+    const targetBookId = editingId;
     const fd = new FormData();
     fd.append('category', field);
     fd.append('originalName', file.name);
@@ -234,13 +235,53 @@ export function AdminBooksSection({
 
     try {
       const res = await promise;
+      if (field === 'cover') {
+        const permanentCoverUrl = (res.reference || '').trim();
+        if (!permanentCoverUrl || /^(blob:|data:|javascript:)/i.test(permanentCoverUrl)) {
+          throw new Error('Cover upload did not return a permanent public URL.');
+        }
+
+        if (targetBookId) {
+          const syncRes = await apiRequest<{ book: Book }>(
+            `/api/admin/books/${targetBookId}/cover`,
+            {
+              method: 'PATCH',
+              body: { coverUrl: permanentCoverUrl },
+            }
+          );
+          const syncedCoverUrl = syncRes.book.coverUrl || permanentCoverUrl;
+          setForm((f) => ({ ...f, coverUrl: syncedCoverUrl }));
+          setBooks((prev) => prev.map((b) => (b.id === syncRes.book.id ? syncRes.book : b)));
+          setUploads((prev) => ({
+            ...prev,
+            cover: {
+              status: 'done',
+              progress: { loaded: file.size, total: file.size, percent: 100 },
+              lastFile: file,
+            },
+          }));
+          await Promise.all([loadData(), refreshStorefront()]);
+          notify(`Cover updated and published live for "${syncRes.book.title}".`, 'success');
+        } else {
+          setForm((f) => ({ ...f, coverUrl: permanentCoverUrl }));
+          setUploads((prev) => ({
+            ...prev,
+            cover: {
+              status: 'done',
+              progress: { loaded: file.size, total: file.size, percent: 100 },
+              lastFile: file,
+            },
+          }));
+          notify(`Uploaded cover "${file.name}". Click "Create Edition" to publish this book.`, 'success');
+        }
+        return;
+      }
+
       setUploads((prev) => ({
         ...prev,
         [field]: { status: 'done', progress: { loaded: file.size, total: file.size, percent: 100 }, lastFile: file },
       }));
-      if (field === 'cover') {
-        setForm((f) => ({ ...f, coverUrl: res.reference }));
-      } else if (field === 'spine') {
+      if (field === 'spine') {
         setForm((f) => ({ ...f, spineUrl: res.reference }));
       } else if (field === 'sample') {
         setForm((f) => ({ ...f, sampleFileUrl: res.reference }));
@@ -257,20 +298,28 @@ export function AdminBooksSection({
       }
       notify(`Uploaded ${field} asset "${file.name}".`, 'success');
     } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : 'Upload failed.';
       setUploads((prev) => ({
         ...prev,
         [field]: {
           status: 'error',
           progress: null,
-          error: err instanceof Error ? err.message : 'Upload failed.',
+          error: errorMessage,
           lastFile: file,
         },
       }));
+      if (field === 'cover') {
+        notify(`Cover update failed: ${errorMessage}`, 'error');
+      }
     }
   };
 
   const handleSaveBook = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (uploads.cover.status === 'uploading') {
+      notify('Please wait for the cover image upload to complete before saving.', 'info');
+      return;
+    }
     setSaving(true);
     try {
       const payload = {
@@ -502,6 +551,7 @@ export function AdminBooksSection({
     return true;
   });
 
+  const editingBook = editingId ? books.find((b) => b.id === editingId) : undefined;
   const previewBook: Book = {
     id: editingId || 'preview',
     slug: 'preview',
@@ -532,8 +582,8 @@ export function AdminBooksSection({
     published: form.published,
     available: form.available,
     salesCount: 0,
-    createdAt: '',
-    updatedAt: '',
+    createdAt: editingBook?.createdAt || '',
+    updatedAt: editingBook?.updatedAt || '',
   };
 
   const renderUploadBox = (
@@ -896,7 +946,9 @@ export function AdminBooksSection({
                   'Book Cover Image (Optional)',
                   'image/png,image/jpeg,image/webp',
                   form.coverUrl ? 'Custom Cover Linked' : '',
-                  'PNG/JPG/WebP up to 15 MB. Leave blank for default clothbound cover.'
+                  editingId
+                    ? 'PNG/JPG/WebP up to 15 MB. Saves & syncs live to the storefront immediately.'
+                    : 'PNG/JPG/WebP up to 15 MB. Leave blank for default clothbound cover.'
                 )}
                 {renderUploadBox(
                   'spine',
@@ -1136,11 +1188,17 @@ export function AdminBooksSection({
                   </button>
                   <button
                     type="submit"
-                    disabled={saving}
+                    disabled={saving || uploads.cover.status === 'uploading'}
                     className="inline-flex items-center gap-1.5 bg-[var(--accent)] px-6 py-2.5 text-xs font-semibold tracking-wider text-[#FFFCF6] uppercase disabled:opacity-50"
                   >
                     <BookOpen size={14} />
-                    {saving ? 'Saving...' : editingId ? 'Save & Sync Live' : 'Create Edition'}
+                    {uploads.cover.status === 'uploading'
+                      ? 'Uploading Cover...'
+                      : saving
+                        ? 'Saving...'
+                        : editingId
+                          ? 'Save & Sync Live'
+                          : 'Create Edition'}
                   </button>
                 </div>
               </div>

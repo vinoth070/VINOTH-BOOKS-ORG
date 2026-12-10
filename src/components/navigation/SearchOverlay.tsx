@@ -9,12 +9,16 @@ import { BookCoverArtwork } from '../book/BookArtwork';
 const RECENT_KEY = 'vinoth-books-recent-searches';
 
 export function SearchOverlay() {
-  const { searchOpen, setSearchOpen, openBookDetail } = useApp();
+  const { books: storefrontBooks, searchOpen, setSearchOpen, openBookDetail } = useApp();
   const [queryText, setQueryText] = useState('');
   const [results, setResults] = useState<Book[]>([]);
   const [loading, setLoading] = useState(false);
   const [recent, setRecent] = useState<string[]>([]);
   const inputRef = useRef<HTMLInputElement | null>(null);
+
+  const catalogSyncKey = storefrontBooks
+    .map((b) => `${b.id}:${b.updatedAt}:${b.coverUrl || ''}`)
+    .join('|');
 
   useEffect(() => {
     if (!searchOpen) return;
@@ -36,6 +40,7 @@ export function SearchOverlay() {
   // Debounced backend search query
   useEffect(() => {
     if (!searchOpen) return;
+    let cancelled = false;
     const trimmed = queryText.trim();
     const timer = window.setTimeout(() => {
       setLoading(true);
@@ -43,12 +48,21 @@ export function SearchOverlay() {
         ? `/api/public/books?q=${encodeURIComponent(trimmed)}`
         : '/api/public/books?sort=featured';
       void apiRequest<{ books: Book[] }>(url)
-        .then((res) => setResults(res.books.slice(0, 8)))
-        .catch(() => setResults([]))
-        .finally(() => setLoading(false));
+        .then((res) => {
+          if (!cancelled) setResults(res.books.slice(0, 8));
+        })
+        .catch(() => {
+          if (!cancelled) setResults([]);
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
     }, 180);
-    return () => window.clearTimeout(timer);
-  }, [queryText, searchOpen]);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [queryText, searchOpen, catalogSyncKey]);
 
   if (!searchOpen) return null;
 
